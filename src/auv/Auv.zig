@@ -1,5 +1,5 @@
 const std = @import("std");
-const math = @import("math.zig");
+const math = @import("../math.zig");
 
 /// Constants shared with `include/auv.h`/`include/object_classes.h`.
 /// Zig 0.17 removed `@cImport`; the ABI structs below remain `extern` and the

@@ -1,6 +1,6 @@
 //! Body-frame control geometry: constrained looks, thrust subspace, and PID errors.
 const std = @import("std");
-const math = @import("math.zig");
+const math = @import("../math.zig");
 
 pub const Vec3 = math.Vector3f;
 pub const Quat = math.Quaternionf; // x,y,z,w

@@ -1,11 +1,11 @@
 //! AUV control targets, PID history, thruster allocation, and DNA wire documents.
 const std = @import("std");
 const Auv = @import("Auv.zig");
-const MissionConfig = @import("MissionConfig.zig");
-const MissionIO = @import("MissionIO.zig");
-const math = @import("math.zig");
+const MissionConfig = @import("../MissionConfig.zig");
+const MissionIO = @import("../MissionIO.zig");
+const math = @import("../math.zig");
 const bc = @import("BodyControl.zig");
-const reflection = @import("ReflectionWriter.zig");
+const reflection = @import("../ReflectionWriter.zig");
 const AuvRobot = @This();
 
 pub const Observations = Auv.Frame;
@@ -99,7 +99,7 @@ pub const Wire = struct {
     pub const SnapshotBuffers = struct {
         clear_screen: bool = false,
 
-        /// The returned document borrows scratch storage and the step and thruster slices.
+        /// The returned document borrows scratch storage and the step text.
         pub fn capture(
             self: *SnapshotBuffers,
             robot: *const AuvRobot,
@@ -107,8 +107,9 @@ pub const Wire = struct {
             config: *const MissionConfig.MissionConfig,
             goals: *const std.Deque(Goal),
             step: []const u8,
-            thrusters: []const f32,
+            command: *const ActuatorCommand,
         ) TelemetryDoc {
+            const thrusters = command.values[0..command.len];
             const state = &robot.state;
             var doc: TelemetryDoc = .{
                 .robot = state.*,

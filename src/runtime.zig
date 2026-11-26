@@ -1,13 +1,15 @@
 const std = @import("std");
 const Io = std.Io;
 
-const Auv = @import("Auv.zig");
 const MissionConfig = @import("MissionConfig.zig");
 const MissionIO = @import("MissionIO.zig");
-const Serial = @import("Serial.zig");
 const reflection = @import("ReflectionWriter.zig");
 
 const simulator_enabled = @import("build_options").simulator;
+const selected_vehicle = @import("build_options").vehicle;
+const hardware_auv = selected_vehicle == .auv and !simulator_enabled;
+const Auv = if (hardware_auv) @import("auv/Auv.zig") else void;
+const Serial = if (hardware_auv) @import("auv/Serial.zig") else void;
 const SimSession = if (simulator_enabled) @import("simulator/Session.zig").Session else void;
 
 const Visualizer = if (simulator_enabled) @import("Visualizer.zig") else void;
@@ -33,8 +35,10 @@ pub fn Vehicle(comptime Robot: type) type {
         pub var pending: Robot.ActuatorCommand = .{};
         pub var pending_valid: bool = false;
 
+        const mobile_backend = @hasDecl(Robot, "bind");
+
         pub var io: Io = undefined;
-        pub var frame: Auv.Frame = undefined;
+        pub var frame: Robot.Observations = undefined;
         pub var config: MissionConfig.MissionConfig = undefined;
         pub var telemetry_doc: Wire.TelemetryDoc = Wire.emptyTelemetry();
         pub var snapshot_buffers: Wire.SnapshotBuffers = .{};
@@ -43,11 +47,11 @@ pub fn Vehicle(comptime Robot: type) type {
         pub var previous_frame_ns: ?u64 = null;
 
         pub var session: SimSession = undefined;
-        pub var auv: if (simulator_enabled) void else ?Auv = if (simulator_enabled) {} else null;
-        pub var loader: if (simulator_enabled) void else ?MissionIO.MissionDiynLoader = if (simulator_enabled) {} else null;
-        pub var serial: if (simulator_enabled) void else ?Serial.Port = if (simulator_enabled) {} else null;
-        pub var parser: if (simulator_enabled) void else Serial.Parser = if (simulator_enabled) {} else .{};
-        pub var hardware_frame_time: if (simulator_enabled) void else ?Io.Clock.Timestamp = if (simulator_enabled) {} else null;
+        pub var auv: if (hardware_auv) ?Auv else void = if (hardware_auv) null else {};
+        pub var loader: if (hardware_auv) ?MissionIO.MissionDiynLoader else void = if (hardware_auv) null else {};
+        pub var serial: if (hardware_auv) ?Serial.Port else void = if (hardware_auv) null else {};
+        pub var parser: if (hardware_auv) Serial.Parser else void = if (hardware_auv) .{} else {};
+        pub var hardware_frame_time: if (hardware_auv) ?Io.Clock.Timestamp else void = if (hardware_auv) null else {};
 
         fn frameElapsed(previous: *?u64, current: u64) ?f64 {
             const last = previous.*;
@@ -65,8 +69,13 @@ pub fn Vehicle(comptime Robot: type) type {
 
         fn pollCommands() !void {
             try telemetry.pollControl(io, &config);
+            if (comptime mobile_backend and @hasDecl(Robot, "acceptDirect")) {
+                if (telemetry.state != .running) return;
+            }
             while (telemetry.takeDnaPacket()) |bytes| {
-                if (reflection.matchesDocument(Wire.TeleopDoc, bytes)) {
+                if (comptime mobile_backend and @hasDecl(Robot, "acceptDirect")) {
+                    robot.acceptDirect(io, bytes);
+                } else if (reflection.matchesDocument(Wire.TeleopDoc, bytes)) {
                     telemetry.storeTeleopPacket(bytes);
                 } else if (reflection.matchesDocument(Wire.ThrusterDoc, bytes)) {
                     const decoded = reflection.read(Wire.ThrusterDoc, bytes) catch continue;
@@ -76,7 +85,7 @@ pub fn Vehicle(comptime Robot: type) type {
         }
 
         fn presentTelemetryFrame(frame_ptr: ?*const Wire.TelemetryDoc) !void {
-            if (comptime !simulator_enabled) return;
+            if (comptime !simulator_enabled or mobile_backend) return;
             const embedded = visualizer orelse return;
             if (Visualizer.shouldClose()) return error.WindowClosed;
 
@@ -142,7 +151,7 @@ pub fn Vehicle(comptime Robot: type) type {
                 &config,
                 goals,
                 step,
-                pending.values[0..pending.len],
+                &pending,
             );
             telemetry.publishTelemetry(io, &telemetry_doc);
             if (comptime simulator_enabled) {
@@ -162,7 +171,9 @@ pub fn Vehicle(comptime Robot: type) type {
             robot.observe(&observations);
 
             var actuator_cmd: Robot.ActuatorCommand = .{};
-            if (config.mission_id == .thruster_control) {
+            if (comptime mobile_backend and @hasDecl(Robot, "fillDirect")) {
+                if (!robot.fillDirect(io, &actuator_cmd)) robot.update(&observations, &config, elapsed, &actuator_cmd);
+            } else if (config.mission_id == .thruster_control) {
                 actuator_cmd.len = telemetry.direct_len;
                 @memcpy(actuator_cmd.values[0..actuator_cmd.len], telemetry.direct_values[0..actuator_cmd.len]);
             } else {
@@ -175,7 +186,7 @@ pub fn Vehicle(comptime Robot: type) type {
         pub fn initApp(allocator: std.mem.Allocator, io_in: Io, windowed: bool, startup: bool) !void {
             if (startup) {
                 io = io_in;
-                config = MissionConfig.startup_config;
+                if (comptime !mobile_backend) config = MissionConfig.startup_config;
                 if (windowed) config.runtime.telemetry_transport = .disabled;
 
                 var bootstrap = config;
@@ -208,11 +219,28 @@ pub fn Vehicle(comptime Robot: type) type {
 
             try serviceWithoutFrame();
             try config.validate();
+            if (comptime mobile_backend) {
+                try robot.bind(io, &config);
+                mission_active = true;
+                errdefer {
+                    mission_active = false;
+                    if (@hasDecl(Robot, "close")) robot.close();
+                }
+                pending = .{};
+                pending_valid = false;
+                previous_frame_ns = null;
+                telemetry_doc = Wire.emptyTelemetry();
+                snapshot_buffers = .{};
+                robot.reset();
+                frame = std.mem.zeroes(Robot.Observations);
+                return;
+            }
+            if (config.runtime.mission_profile == .mentorpi_acker) return error.InvalidProfile;
             const tam_len = config.tam_len;
 
             if (config.runtime.serial_port.len != 0) switch (config.runtime.mission_profile) {
                 .proteus_hwd => {},
-                .stonefish_sim, .mujoco_sim => return error.InvalidThrusterCount,
+                .stonefish_sim, .mujoco_sim, .mentorpi_acker => return error.InvalidThrusterCount,
             };
 
             const realtime = visualizer != null or config.runtime.sim_realtime or config.runtime.serial_port.len != 0;
@@ -238,7 +266,7 @@ pub fn Vehicle(comptime Robot: type) type {
                 const stonefish_temporal_thrusters = if (auv) |loaded| loaded.stonefish_temporal_thrusters != null else false;
                 if (config.runtime.serial_port.len == 0 and !stonefish_temporal_thrusters) return error.MissingOutput;
                 try pollCommands();
-                var initial_frame: Auv.Frame = undefined;
+                var initial_frame: Robot.Observations = undefined;
                 try gatherSensors(&initial_frame);
                 try pollCommands();
                 if (config.runtime.serial_port.len != 0) {
@@ -258,11 +286,12 @@ pub fn Vehicle(comptime Robot: type) type {
             }
 
             robot.reset();
-            frame = std.mem.zeroes(Auv.Frame);
+            frame = std.mem.zeroes(Robot.Observations);
         }
 
         pub fn deinitApp(allocator: std.mem.Allocator) void {
             deinitMission();
+            if (comptime mobile_backend and @hasDecl(Robot, "close")) robot.close();
             if (comptime simulator_enabled) {
                 if (visualizer) |embedded| {
                     if (embedded.has_scene_meshes) embedded.scene_meshes.deinit();
@@ -277,6 +306,10 @@ pub fn Vehicle(comptime Robot: type) type {
 
         pub fn deinitMission() void {
             if (!mission_active) return;
+            if (comptime mobile_backend) {
+                mission_active = false;
+                return;
+            }
             if (comptime simulator_enabled) {
                 if (visualizer) |embedded| {
                     if (embedded.has_scene_meshes) {
@@ -299,13 +332,13 @@ pub fn Vehicle(comptime Robot: type) type {
         }
 
         fn readSerialReplies() !bool {
-            if (comptime simulator_enabled) return false;
+            if (comptime !hardware_auv) return false;
             if (serial) |*port| return try port.readReplies(&parser);
             return false;
         }
 
         fn paceHardwareFrame() !void {
-            if (comptime simulator_enabled) return;
+            if (comptime !hardware_auv) return;
             if (serial == null) return;
             if (hardware_frame_time) |previous| {
                 const remaining = 16_666_667 - previous.untilNow(io).raw.toNanoseconds();
@@ -314,7 +347,12 @@ pub fn Vehicle(comptime Robot: type) type {
             hardware_frame_time = .now(io, .awake);
         }
 
-        fn gatherSensors(out: *Auv.Frame) !void {
+        fn gatherSensors(out: *Robot.Observations) !void {
+            if (comptime mobile_backend and @hasDecl(Robot, "exchange")) {
+                defer pending_valid = false;
+                try robot.exchange(io, out, &pending, pending_valid);
+                return;
+            }
             if (comptime simulator_enabled) {
                 if (pending_valid and pending.len > 0) {
                     var buf: [MissionConfig.thruster_count]f32 = @splat(0);
@@ -350,4 +388,7 @@ pub fn Vehicle(comptime Robot: type) type {
     };
 }
 
-pub const App = Vehicle(@import("AuvRobot.zig"));
+pub const Runtime = switch (selected_vehicle) {
+    .auv => Vehicle(@import("auv/AuvRobot.zig")),
+    .mentorpi => Vehicle(@import("mobile/MobileRobot.zig").PortRobot),
+};

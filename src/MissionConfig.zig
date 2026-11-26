@@ -1,6 +1,6 @@
 //! Compiled startup defaults and vehicle tuning presets.
 const std = @import("std");
-const bc = @import("BodyControl.zig");
+const bc = @import("auv/BodyControl.zig");
 const math = @import("math.zig");
 const simulator_default = @import("build_options").simulator;
 
@@ -64,6 +64,53 @@ pub const OdometryPid = struct {
     kd: math.Vector6f,
 };
 
+pub const HeadingPid = struct {
+    kp: f64 = 0,
+    ki: f64 = 0,
+    kd: f64 = 0,
+};
+
+pub const MotorDirection = enum(u8) { normal, reversed };
+
+pub const RoverMotor = struct {
+    id: u8 = 0,
+    direction: MotorDirection = .normal,
+    max_rps: f32 = 0,
+};
+
+pub const RoverSteering = struct {
+    pub const Limit = struct {
+        /// Positive angle magnitude at the calibrated travel limit.
+        angle_rad: f64 = 0,
+        pulse_us: u16 = 0,
+    };
+
+    servo_id: u8 = 0,
+    center_us: u16 = 0,
+    left: Limit = .{},
+    right: Limit = .{},
+    transition_ms: u16 = 20,
+};
+
+/// Measured MentorPi geometry and actuator mapping. AUV presets leave this at zero.
+pub const RoverChassis = struct {
+    wheelbase_m: f64 = 0,
+    rear_track_m: f64 = 0,
+    wheel_diameter_m: f64 = 0,
+    left_motor: RoverMotor = .{},
+    right_motor: RoverMotor = .{},
+    steering: RoverSteering = .{},
+    max_speed_mps: f64 = 0.15,
+    heading_pid: HeadingPid = .{},
+
+    pub fn valid(self: RoverChassis) bool {
+        return positiveFinite(self.wheelbase_m) and positiveFinite(self.rear_track_m) and
+            positiveFinite(self.wheel_diameter_m * std.math.pi) and positiveFinite(self.max_speed_mps) and
+            validRoverMotor(self.left_motor) and validRoverMotor(self.right_motor) and
+            self.left_motor.id != self.right_motor.id and validRoverSteering(self.steering);
+    }
+};
+
 pub const Ibvs = struct {
     center_deadband: f64,
     target_height: f64,
@@ -76,6 +123,7 @@ pub const MissionProfileId = enum(u8) {
     stonefish_sim,
     mujoco_sim,
     proteus_hwd,
+    mentorpi_acker,
 
     pub fn fromName(name: []const u8) ?MissionProfileId {
         return std.meta.stringToEnum(MissionProfileId, name);
@@ -97,6 +145,7 @@ pub const MissionProfiles = struct {
     stonefish_sim: MissionConfig,
     mujoco_sim: MissionConfig,
     proteus_hwd: MissionConfig,
+    mentorpi_acker: MissionConfig,
 };
 
 /// Teleop/telemetry, hardware serial, and simulation I/O — set in presets; rebuild to change.
@@ -131,9 +180,13 @@ pub const RuntimeConfig = struct {
     }
 
     pub fn validate(self: *const RuntimeConfig) MissionConfig.ValidateError!void {
-        if (self.sim_robot.len == 0 or self.sim_scene.len == 0) return error.InvalidPath;
-        if (self.sensor_library.len == 0 and self.mission_profile != .mujoco_sim) return error.InvalidPath;
-        if (self.serial_port.len != 0 and self.mission_profile != .proteus_hwd) return error.InvalidProfile;
+        if (self.mission_profile == .mentorpi_acker) {
+            if ((try self.serial_port.sentinelSlice()).len == 0) return error.InvalidPath;
+        } else {
+            if (self.sim_robot.len == 0 or self.sim_scene.len == 0) return error.InvalidPath;
+            if (self.sensor_library.len == 0 and self.mission_profile != .mujoco_sim) return error.InvalidPath;
+            if (self.serial_port.len != 0 and self.mission_profile != .proteus_hwd) return error.InvalidProfile;
+        }
         if (self.teleop_port != control_port and !@import("builtin").is_test) return error.InvalidPath;
         switch (self.telemetry_transport) {
             .udp => _ = try self.telemetryAddr(),
@@ -164,6 +217,7 @@ pub const MissionConfig = struct {
     queue_capacity: u16,
     print_stuff: bool,
     clear_print_stuff: bool,
+    rover: RoverChassis = .{},
 
     pub fn operationallyEqual(a: *const MissionConfig, b: *const MissionConfig) bool {
         return a.mission_id == b.mission_id and a.runtime.operationallyEqual(&b.runtime);
@@ -184,13 +238,22 @@ pub const MissionConfig = struct {
         InvalidQueueCapacity,
         InvalidInteractionCols,
         InvalidTextLength,
+        InvalidConfiguration,
     };
 
     pub fn validate(self: *const MissionConfig) ValidateError!void {
         try self.runtime.validate();
         if (self.tam_len != compiledProfile(self.runtime.mission_profile).tam_len) return error.InvalidProfile;
-        if (self.tam_len == 0 or self.tam_len > thruster_count) return error.InvalidTamLen;
         if (self.queue_capacity == 0 or self.queue_capacity > queue_capacity_max) return error.InvalidQueueCapacity;
+        if (self.runtime.mission_profile == .mentorpi_acker) {
+            switch (self.mission_id) {
+                .mission_control, .teleop, .thruster_control => {},
+                .prequalify_coco, .prequalify_robosub => return error.InvalidProfile,
+            }
+            if (!self.rover.valid()) return error.InvalidConfiguration;
+            return;
+        }
+        if (self.tam_len == 0 or self.tam_len > thruster_count) return error.InvalidTamLen;
         if (self.ibvs.interaction_cols == 0 or self.ibvs.interaction_cols > max_ibvs_error_cols) return error.InvalidInteractionCols;
     }
 };
@@ -316,10 +379,56 @@ fn presetProteusHwd() MissionConfig {
     return config;
 }
 
+fn presetMentorPi() MissionConfig {
+    var config = presetBaseline();
+    config.runtime.mission_profile = .mentorpi_acker;
+    config.runtime.sensor_library = .{};
+    config.runtime.serial_port = FixedText(path_max).fromLiteral("/dev/rrc");
+    config.runtime.sim_robot = .{};
+    config.runtime.sim_scene = .{};
+    config.mission_id = .mission_control;
+    config.goal_dist_threshold = 0.10;
+    config.rover = .{
+        .wheelbase_m = 0.145,
+        .rear_track_m = 0.133,
+        .wheel_diameter_m = 0.067,
+        .left_motor = .{ .id = 2, .direction = .normal, .max_rps = 2 },
+        .right_motor = .{ .id = 4, .direction = .reversed, .max_rps = 2 },
+        .steering = .{
+            .servo_id = 3,
+            .center_us = 1500,
+            .left = .{ .angle_rad = 0.40, .pulse_us = 1750 },
+            .right = .{ .angle_rad = 0.35, .pulse_us = 1250 },
+        },
+    };
+    return config;
+}
+
+fn positiveFinite(value: f64) bool {
+    return std.math.isFinite(value) and value > 0;
+}
+
+fn validRoverMotor(motor: RoverMotor) bool {
+    return motor.id >= 1 and motor.id <= 4 and positiveFinite(motor.max_rps);
+}
+
+fn validRoverSteering(steering: RoverSteering) bool {
+    const left = steering.left;
+    const right = steering.right;
+    const center = steering.center_us;
+    return steering.servo_id >= 1 and steering.servo_id <= 4 and
+        positiveFinite(left.angle_rad) and left.angle_rad < std.math.pi * 0.5 and
+        positiveFinite(right.angle_rad) and right.angle_rad < std.math.pi * 0.5 and
+        left.pulse_us != 0 and right.pulse_us != 0 and
+        ((left.pulse_us < center and center < right.pulse_us) or
+            (right.pulse_us < center and center < left.pulse_us));
+}
+
 pub const mission_profiles: MissionProfiles = .{
     .stonefish_sim = presetStonefishSim(),
     .mujoco_sim = presetMujocoSim(),
     .proteus_hwd = presetProteusHwd(),
+    .mentorpi_acker = presetMentorPi(),
 };
 
 /// Return the compiled profile used to initialize runtime configuration.
@@ -328,6 +437,7 @@ pub fn compiledProfile(profile: MissionProfileId) *const MissionConfig {
         .stonefish_sim => &mission_profiles.stonefish_sim,
         .mujoco_sim => &mission_profiles.mujoco_sim,
         .proteus_hwd => &mission_profiles.proteus_hwd,
+        .mentorpi_acker => &mission_profiles.mentorpi_acker,
     };
 }
 
@@ -444,3 +554,19 @@ pub const startup_config: MissionConfig = blk: {
     if (startup_profile == .proteus_hwd) config.mission_id = startup_mission;
     break :blk config;
 };
+
+test "mentorpi preset accepts direct-drive mission ids and a measured chassis" {
+    var config = mission_profiles.mentorpi_acker;
+    try config.validate();
+    config.mission_id = .teleop;
+    try config.validate();
+    config.mission_id = .thruster_control;
+    try config.validate();
+    config.mission_id = .prequalify_coco;
+    try std.testing.expectError(error.InvalidProfile, config.validate());
+    config.mission_id = .prequalify_robosub;
+    try std.testing.expectError(error.InvalidProfile, config.validate());
+    config.mission_id = .mission_control;
+    config.rover.wheelbase_m = 0;
+    try std.testing.expectError(error.InvalidConfiguration, config.validate());
+}

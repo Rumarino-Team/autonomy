@@ -53,6 +53,7 @@ pub fn sceneCatalogBytes(profile: anytype) []const u8 {
         .stonefish_sim => alignedEmbed(@embedFile(scene_catalog_by_profile.stonefish_sim)),
         .mujoco_sim => alignedEmbed(@embedFile(scene_catalog_by_profile.mujoco_sim)),
         .proteus_hwd => alignedEmbed(@embedFile(scene_catalog_by_profile.proteus_hwd)),
+        .mentorpi_acker => &.{},
     };
 }
 

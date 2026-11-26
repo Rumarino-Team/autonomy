@@ -2,7 +2,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const Io = std.Io;
 const math = @import("math.zig");
-const Auv = @import("Auv.zig");
+const Auv = @import("auv/Auv.zig");
 const MissionConfig = @import("MissionConfig.zig");
 const reflection = @import("ReflectionWriter.zig");
 
@@ -209,7 +209,7 @@ pub const MissionDiynLoader = struct {
             ) orelse return error.MissingAuvDeinit,
             .stonefish_temporal_thrusters = loader.dynlib.lookup(
                 *const Auv.StonefishTemporalSetThrusters,
-                @import("StonefishTemporalBridge.zig").symbol,
+                @import("auv/StonefishTemporalBridge.zig").symbol,
             ),
         };
         return loaded;
@@ -539,6 +539,7 @@ pub const Telemetry = struct {
     dna_read: u8 = 0,
     mission_command: ?MissionCommand = null,
     pending_lifecycle: ?error{ MissionRestart, MissionStopped } = null,
+    runtime_actions_enabled: bool = false,
     accepted_client_id: u64 = 0,
     accepted_request_id: u64 = 0,
     clients: [16]struct { id: u64 = 0, request: u64 = 0 } = @splat(.{}),
@@ -584,6 +585,7 @@ pub const Telemetry = struct {
             .stdout_log_freq_div = config.log_freq_div,
             .control_socket = control_socket,
             .initial_config = config,
+            .runtime_actions_enabled = config.runtime.mission_profile == .mentorpi_acker,
         };
         return telemetry;
     }
@@ -676,6 +678,8 @@ pub const Telemetry = struct {
     }
 
     pub fn applyConfig(self: *Telemetry, io: Io, current: *MissionConfig.MissionConfig, packet: LiveConfigPacket) !void {
+        if (current.runtime.mission_profile == .mentorpi_acker) return error.MobileConfigurationReadOnly;
+        if (packet.config.runtime.mission_profile == .mentorpi_acker) return error.InvalidProfile;
         try packet.validate();
         if (packet.revision != self.revision) {
             var ack = LiveConfigPacket.fromRuntimeConfig(current);
@@ -727,9 +731,15 @@ pub const Telemetry = struct {
         self.clients[index].request = request.request_id;
         self.accepted_client_id = request.client_id;
         self.accepted_request_id = request.request_id;
+        // The AUV runtime currently acknowledges requests without applying their actions.
+        if (!self.runtime_actions_enabled) return;
         switch (request.action) {
             .query => unreachable,
-            .start, .stop, .restart => {},
+            .start => if (self.state == .idle or (self.pending_lifecycle != null and self.pending_lifecycle.? == error.MissionStopped)) {
+                self.pending_lifecycle = error.MissionRestart;
+            },
+            .stop => self.pending_lifecycle = error.MissionStopped,
+            .restart => self.pending_lifecycle = error.MissionRestart,
         }
     }
 

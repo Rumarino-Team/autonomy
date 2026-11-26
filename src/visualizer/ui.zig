@@ -1,7 +1,7 @@
 const std = @import("std");
 const rl = @import("raylib");
 const IO = @import("../MissionIO.zig");
-const Wire = @import("../AuvRobot.zig").Wire;
+const Wire = @import("../auv/AuvRobot.zig").Wire;
 
 pub const Status = enum { disabled, connecting, live, ready, stale, unavailable };
 pub const Rect = rl.Rectangle;

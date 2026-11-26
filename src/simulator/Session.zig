@@ -1,6 +1,6 @@
 //! In-process simulation session: scene ownership, physics, and mission frames.
 const std = @import("std");
-const Auv = @import("../Auv.zig");
+const Auv = @import("../auv/Auv.zig");
 const math = @import("../math.zig");
 const Scene = @import("Scene.zig");
 const database = @import("database.zig");

@@ -2,13 +2,14 @@
 const std = @import("std");
 const Auv = @import("Auv.zig");
 const AuvRobot = @import("AuvRobot.zig");
-const MissionConfig = @import("MissionConfig.zig");
-const MissionIO = @import("MissionIO.zig");
-const math = @import("math.zig");
+const MissionConfig = @import("../MissionConfig.zig");
+const MissionIO = @import("../MissionIO.zig");
+const MissionApi = @import("../MissionApi.zig");
+const math = @import("../math.zig");
 const bc = @import("BodyControl.zig");
 const Wire = @import("AuvRobot.zig").Wire;
-const reflection = @import("ReflectionWriter.zig");
-const runtime = @import("runtime.zig").App;
+const reflection = @import("../ReflectionWriter.zig");
+const runtime = @import("../runtime.zig").Runtime;
 const Goal = MissionIO.Goal;
 const c = Auv.c;
 
@@ -251,33 +252,35 @@ fn missionControl() !void {
         step = "waiting_for_mission_command";
         try yieldFrame();
         const command = runtime.telemetry.takeMissionCommand() orelse continue;
+        try MissionApi.dispatch(command, AuvMissionAdapter{});
+    }
+}
 
-        switch (command.kind) {
-            .point => {
-                step = "move_to_point";
-                try yieldPoint(command.position, command.look_direction);
+const AuvMissionAdapter = struct {
+    pub fn moveToPoint(_: AuvMissionAdapter, position: math.Vector3f, look_direction: math.Vector3f) !void {
+        step = "move_to_point";
+        try yieldPoint(position, look_direction);
+    }
+
+    pub fn moveAroundObject(_: AuvMissionAdapter, object_class: u8, maneuver: MissionIO.MissionManeuver) !void {
+        step = "find_object";
+        const object = try yieldFind(object_class);
+        switch (maneuver) {
+            .move => {
+                step = "move_to_object";
+                try yieldMoveTo(object);
             },
-            .object => {
-                step = "find_object";
-                const object = try yieldFind(command.object_class);
-                switch (command.maneuver) {
-                    .move => {
-                        step = "move_to_object";
-                        try yieldMoveTo(object);
-                    },
-                    .pass => {
-                        step = "pass_object";
-                        try yieldPass(object);
-                    },
-                    .circle => {
-                        step = "circle_object";
-                        try yieldCircle(object);
-                    },
-                }
+            .pass => {
+                step = "pass_object";
+                try yieldPass(object);
+            },
+            .circle => {
+                step = "circle_object";
+                try yieldCircle(object);
             },
         }
     }
-}
+};
 
 fn cocoMission() !void {
     step = "find_person";

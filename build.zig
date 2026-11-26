@@ -53,9 +53,14 @@ pub fn build(b: *std.Build) !void {
         }),
     });
 
+    const Vehicle = enum { auv, mentorpi };
+    const vehicle = b.option(Vehicle, "vehicle", "Vehicle to compile and install") orelse .auv;
     const simulator = b.option(bool, "simulator", "Compile the native Zig/MuJoCo simulator") orelse false;
+    if (vehicle == .mentorpi and simulator) @panic("-Dsimulator and -Dvehicle=mentorpi cannot be combined");
+    if (vehicle == .mentorpi and target.result.os.tag != .linux) @panic("-Dvehicle=mentorpi requires linux");
     const build_options = b.addOptions();
     build_options.addOption(bool, "simulator", simulator);
+    build_options.addOption(Vehicle, "vehicle", .auv);
     exe.root_module.addOptions("build_options", build_options);
     var mujoco_build_step: ?*std.Build.Step = null;
     if (simulator) {
@@ -99,7 +104,8 @@ pub fn build(b: *std.Build) !void {
 
     exe.root_module.link_libc = true;
     exe.root_module.addIncludePath(b.path("include"));
-    b.installArtifact(exe);
+    var selected: *std.Build.Step.Compile = exe;
+    if (vehicle == .auv) b.installArtifact(exe);
     const raylib_dep = b.dependency("raylib_zig", .{
         .target = target,
         .optimize = optimize,
@@ -179,14 +185,19 @@ pub fn build(b: *std.Build) !void {
     const install_viewer = b.addInstallArtifact(viewer, .{});
     const viewer_step = b.step("viewer", "Build the Zig telemetry viewer");
     viewer_step.dependOn(&install_viewer.step);
-    const run_step = b.step("run", "Run the app");
-    const run_cmd = b.addRunArtifact(exe);
-    run_step.dependOn(&run_cmd.step);
-
-    run_cmd.step.dependOn(b.getInstallStep());
-
-    run_cmd.addPassthruArgs();
-
+    if (target.result.os.tag == .linux) {
+        const rover_module = b.createModule(.{
+            .root_source_file = b.path("src/rover_viewer.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{.{ .name = "raylib", .module = raylib }},
+        });
+        rover_module.addOptions("build_options", build_options);
+        const rover_viewer = b.addExecutable(.{ .name = "rover-viewer", .root_module = rover_module });
+        const rover_step = b.step("rover-viewer", "Build the rover actuator viewer");
+        rover_step.dependOn(&b.addInstallArtifact(rover_viewer, .{}).step);
+    }
     const test_module = b.createModule(.{
         .root_source_file = b.path("src/main.zig"),
         .target = target,
@@ -207,6 +218,38 @@ pub fn build(b: *std.Build) !void {
     // Independent test suites run in parallel.
     const test_step = b.step("test", "Run tests");
     test_step.dependOn(&run_exe_tests.step);
+
+    if (target.result.os.tag == .linux) {
+        const mobile_options = b.addOptions();
+        mobile_options.addOption(bool, "simulator", false);
+        mobile_options.addOption(Vehicle, "vehicle", .mentorpi);
+        const mobile_module = b.createModule(.{
+            .root_source_file = b.path("src/main.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        });
+        mobile_module.addOptions("build_options", mobile_options);
+        const mobile = b.addExecutable(.{ .name = "mobile-robot", .root_module = mobile_module });
+        const install_mobile = b.addInstallArtifact(mobile, .{});
+        const mobile_step = b.step("mobile-robot", "Build the MentorPi mission runtime");
+        mobile_step.dependOn(&install_mobile.step);
+        if (vehicle == .mentorpi) {
+            b.getInstallStep().dependOn(&install_mobile.step);
+            selected = mobile;
+        }
+
+        const mobile_tests = b.addRunArtifact(b.addTest(.{ .root_module = mobile_module }));
+        const mobile_test_step = b.step("test-mobile", "Test the MentorPi mission runtime");
+        mobile_test_step.dependOn(&mobile_tests.step);
+        test_step.dependOn(&mobile_tests.step);
+    }
+
+    const run_step = b.step("run", "Run the app");
+    const run_cmd = b.addRunArtifact(selected);
+    run_step.dependOn(&run_cmd.step);
+    run_cmd.step.dependOn(b.getInstallStep());
+    run_cmd.addPassthruArgs();
 
     const integration = b.addSystemCommand(&.{"python3"});
     integration.addFileArg(b.path("tests/serial_integration.py"));
