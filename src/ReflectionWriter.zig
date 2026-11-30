@@ -1,4 +1,4 @@
-//! AUTODNA1 documents: the schema section records Zig row layout at build time; row bytes
+//! REFLECT1 reflective wire: the schema section records Zig row layout at build time; row bytes
 //! follow those structs. Reads require a matching schema fingerprint.
 const std = @import("std");
 const abi_mod = @import("simulator/abi.zig");
@@ -6,7 +6,7 @@ const abi_mod = @import("simulator/abi.zig");
 pub const ColumnSpan = abi_mod.ColumnSpan;
 pub const rna = abi_mod.rna;
 
-pub const magic = "AUTODNA1";
+pub const magic = "REFLECT1";
 
 pub const max_types = 64;
 pub const max_fields = 384;
@@ -47,7 +47,7 @@ const Layout = struct {
     schema_len: usize,
 };
 
-/// Comptime workspace for `compileLayout`; not retained at runtime.
+/// Comptime workspace for `ReflectiveTypeWrapper` layout; not retained at runtime.
 const CompileLayoutCtx = struct {
     names: [max_names][]const u8 = @splat(""),
     name_len: usize = 0,
@@ -153,65 +153,15 @@ fn schemaTypeName(comptime T: type) []const u8 {
     return full[dot + 1 ..];
 }
 
-fn compileLayout(comptime Root: type) Layout {
-    @setEvalBranchQuota(1_000_000);
-    const info = @typeInfo(Root).@"struct";
-    if (info.is_tuple) @compileError("schema document must be a struct");
-
-    var ctx: CompileLayoutCtx = .{};
-    const root_name = schemaTypeName(Root);
-    const root_name_index = compileLayoutInternName(&ctx, root_name);
-
-    const field_start = ctx.field_len;
-    inline for (info.field_names, info.field_types, info.field_attrs) |field_name, FieldType, attrs| {
-        if (attrs.@"comptime") continue;
-        if (@typeInfo(FieldType) == .pointer) @compileError("schema documents cannot contain slices: " ++ field_name);
-        const type_index = compileLayoutIntern(&ctx, FieldType);
-        if (ctx.field_len >= max_fields) @compileError("too many schema fields");
-        ctx.fields[ctx.field_len] = .{
-            .name_index = compileLayoutInternName(&ctx, field_name),
-            .type_index = type_index,
-            .offset = @offsetOf(Root, field_name),
-            .size = fitU16(@sizeOf(FieldType), field_name),
-            .flags = 0,
-        };
-        ctx.field_len += 1;
-    }
-
-    if (ctx.type_len >= max_types) @compileError("too many schema types");
-    const index: u16 = @intCast(ctx.type_len);
-    ctx.type_len += 1;
-    ctx.type_keys[index] = Root;
-    ctx.types[index] = .{
-        .name_index = root_name_index,
-        .size = fitU16(@sizeOf(Root), root_name),
-        .alignment = fitU8(@alignOf(Root), root_name),
-        .field_start = fitU16(field_start, root_name),
-        .field_count = fitU16(ctx.field_len - field_start, root_name),
-    };
-    var layout: Layout = .{
-        .name_len = ctx.name_len,
-        .names = ctx.names,
-        .type_len = ctx.type_len,
-        .types = ctx.types,
-        .field_len = ctx.field_len,
-        .fields = ctx.fields,
-        .root_type_index = index,
-        .schema_len = 0,
-    };
-    layout.schema_len = schemaBytes(layout);
-    return layout;
-}
-
-fn validateAutodnaHeader(comptime Root: type, bytes: []const u8) !void {
-    const layout = DocumentLayout(Root).layout;
+fn validateReflectiveHeader(comptime Root: type, bytes: []const u8) !void {
+    const layout = ReflectiveTypeWrapper(Root).layout;
     if (bytes.len < header_size or !std.mem.eql(u8, bytes[0..magic.len], magic)) return error.InvalidSchema;
     const schema_len = std.mem.readInt(u32, bytes[magic.len..][0..4], .little);
     if (schema_len != layout.schema_len) return error.IncompatibleSchema;
     const root_type_index = std.mem.readInt(u32, bytes[12..][0..4], .little);
     if (root_type_index != layout.root_type_index) return error.IncompatibleSchema;
-    const expected_hash = comptime documentSchemaHash(Root);
-    const hash = dnaSectionHash(bytes) orelse return error.InvalidSchema;
+    const expected_hash = comptime reflectiveSchemaHash(Root);
+    const hash = schemaSectionHash(bytes) orelse return error.InvalidSchema;
     if (hash != expected_hash) return error.IncompatibleSchema;
 }
 
@@ -225,20 +175,65 @@ fn fitU8(value: usize, label: []const u8) u8 {
     return @intCast(value);
 }
 
-fn schemaBytes(comptime layout: Layout) usize {
-    var size: usize = 4;
-    for (layout.names[0..layout.name_len]) |name| {
-        size += 2 + name.len;
-        if (name.len % 2 != 0) size += 1;
-    }
-    size += 4 + layout.type_len * type_rec_size;
-    size += 4 + layout.field_len * field_rec_size;
-    return size;
-}
-
-fn DocumentLayout(comptime Root: type) type {
+/// Comptime factory for `Root`: encoded schema metadata, payload offset, and the REFLECT1 prefix bytes.
+fn ReflectiveTypeWrapper(comptime Root: type) type {
     return struct {
-        const layout = compileLayout(Root);
+        const layout = blk: {
+            @setEvalBranchQuota(1_000_000);
+            const info = @typeInfo(Root).@"struct";
+            if (info.is_tuple) @compileError("schema document must be a struct");
+
+            var ctx: CompileLayoutCtx = .{};
+            const root_name = schemaTypeName(Root);
+            const root_name_index = compileLayoutInternName(&ctx, root_name);
+
+            const field_start = ctx.field_len;
+            for (info.field_names, info.field_types, info.field_attrs) |field_name, FieldType, attrs| {
+                if (attrs.@"comptime") continue;
+                if (@typeInfo(FieldType) == .pointer) @compileError("schema documents cannot contain slices: " ++ field_name);
+                const type_index = compileLayoutIntern(&ctx, FieldType);
+                if (ctx.field_len >= max_fields) @compileError("too many schema fields");
+                ctx.fields[ctx.field_len] = .{
+                    .name_index = compileLayoutInternName(&ctx, field_name),
+                    .type_index = type_index,
+                    .offset = @offsetOf(Root, field_name),
+                    .size = fitU16(@sizeOf(FieldType), field_name),
+                    .flags = 0,
+                };
+                ctx.field_len += 1;
+            }
+
+            if (ctx.type_len >= max_types) @compileError("too many schema types");
+            const index: u16 = @intCast(ctx.type_len);
+            ctx.type_len += 1;
+            ctx.type_keys[index] = Root;
+            ctx.types[index] = .{
+                .name_index = root_name_index,
+                .size = fitU16(@sizeOf(Root), root_name),
+                .alignment = fitU8(@alignOf(Root), root_name),
+                .field_start = fitU16(field_start, root_name),
+                .field_count = fitU16(ctx.field_len - field_start, root_name),
+            };
+            var out: Layout = .{
+                .name_len = ctx.name_len,
+                .names = ctx.names,
+                .type_len = ctx.type_len,
+                .types = ctx.types,
+                .field_len = ctx.field_len,
+                .fields = ctx.fields,
+                .root_type_index = index,
+                .schema_len = 0,
+            };
+            var schema_size: usize = 4;
+            for (out.names[0..out.name_len]) |name| {
+                schema_size += 2 + name.len;
+                if (name.len % 2 != 0) schema_size += 1;
+            }
+            schema_size += 4 + out.type_len * type_rec_size;
+            schema_size += 4 + out.field_len * field_rec_size;
+            out.schema_len = schema_size;
+            break :blk out;
+        };
         const schema_end = header_size + layout.schema_len;
         const payload = std.mem.alignForward(usize, schema_end, @alignOf(Root));
         const prefix = blk: {
@@ -253,15 +248,15 @@ fn DocumentLayout(comptime Root: type) type {
     };
 }
 
-/// Fingerprint of the schema section `write` emits for a document struct.
-pub fn documentSchemaHash(comptime Root: type) u64 {
+/// Comptime Wyhash of the schema section `write` emits for a reflective row type.
+pub fn reflectiveSchemaHash(comptime Root: type) u64 {
     @setEvalBranchQuota(1_000_000);
-    const D = DocumentLayout(Root);
+    const D = ReflectiveTypeWrapper(Root);
     return comptime std.hash.Wyhash.hash(0, D.prefix[header_size..D.schema_end]);
 }
 
-/// Wyhash of the DNA schema bytes in a finished AUTODNA blob (`header_size`..schema end), or null if not AUTODNA.
-pub fn dnaSectionHash(bytes: []const u8) ?u64 {
+/// Wyhash of the schema section in a finished REFLECT1 blob (`header_size`..schema end), or null if not reflective wire.
+pub fn schemaSectionHash(bytes: []const u8) ?u64 {
     if (bytes.len < header_size or !std.mem.eql(u8, bytes[0..magic.len], magic)) return null;
     const schema_len = std.mem.readInt(u32, bytes[magic.len..][0..4], .little);
     const end = header_size + @as(usize, schema_len);
@@ -324,7 +319,7 @@ fn isColumnRoot(comptime Root: type) bool {
 pub fn write(allocator: std.mem.Allocator, comptime Root: type, value: anytype) ![]align(@alignOf(u64)) u8 {
     if (comptime isColumnRoot(Root)) return writeColumns(allocator, Root, value);
     if (@TypeOf(value) != Root) @compileError("document value does not match " ++ @typeName(Root));
-    const out = try allocator.alignedAlloc(u8, .of(u64), DocumentLayout(Root).payload + @sizeOf(Root));
+    const out = try allocator.alignedAlloc(u8, .of(u64), ReflectiveTypeWrapper(Root).payload + @sizeOf(Root));
     _ = writeRowInto(out, value) catch unreachable;
     return out;
 }
@@ -333,11 +328,11 @@ pub fn write(allocator: std.mem.Allocator, comptime Root: type, value: anytype) 
 pub fn writeRowInto(buf: []u8, value: anytype) error{NoSpaceLeft}![]u8 {
     const Root = @TypeOf(value);
     if (comptime isColumnRoot(Root)) @compileError("use write with column slices for " ++ @typeName(Root));
-    const payload = DocumentLayout(Root).payload;
+    const payload = ReflectiveTypeWrapper(Root).payload;
     const total = payload + @sizeOf(Root);
     if (buf.len < total) return error.NoSpaceLeft;
     const out = buf[0..total];
-    @memcpy(out[0..payload], &DocumentLayout(Root).prefix);
+    @memcpy(out[0..payload], &ReflectiveTypeWrapper(Root).prefix);
     @memset(out[payload..], 0);
 
     const info = @typeInfo(Root).@"struct";
@@ -351,8 +346,8 @@ pub fn writeRowInto(buf: []u8, value: anytype) error{NoSpaceLeft}![]u8 {
 }
 
 pub fn read(comptime Root: type, bytes: []const u8) !Root {
-    try validateAutodnaHeader(Root, bytes);
-    const payload = DocumentLayout(Root).payload;
+    try validateReflectiveHeader(Root, bytes);
+    const payload = ReflectiveTypeWrapper(Root).payload;
     if (payload + @sizeOf(Root) > bytes.len) return error.InvalidSchema;
 
     const info = @typeInfo(Root).@"struct";
@@ -365,9 +360,9 @@ pub fn read(comptime Root: type, bytes: []const u8) !Root {
     return out;
 }
 
-/// Same-build documents: schema section Wyhash must match `documentSchemaHash(Root)`.
-pub fn matchesDocument(comptime Root: type, bytes: []const u8) bool {
-    validateAutodnaHeader(Root, bytes) catch return false;
+/// Same-build blobs: schema section Wyhash must match `reflectiveSchemaHash(Root)`.
+pub fn matchesReflective(comptime Root: type, bytes: []const u8) bool {
+    validateReflectiveHeader(Root, bytes) catch return false;
     return true;
 }
 
@@ -376,13 +371,13 @@ pub fn readColumnDocument(comptime Doc: type, bytes: []const u8) !struct { row: 
     if (comptime !isColumnRoot(Doc)) @compileError("expected a column document: " ++ @typeName(Doc));
     return .{
         .row = try read(Doc, bytes),
-        .payload = DocumentLayout(Doc).payload,
+        .payload = ReflectiveTypeWrapper(Doc).payload,
     };
 }
 
 fn writeColumns(allocator: std.mem.Allocator, comptime Doc: type, build: anytype) ![]align(@alignOf(u64)) u8 {
     const info = @typeInfo(Doc).@"struct";
-    const payload = DocumentLayout(Doc).payload;
+    const payload = ReflectiveTypeWrapper(Doc).payload;
 
     var tail: usize = payload + @sizeOf(Doc);
     var col_off: [max_fields]u32 = undefined;
@@ -410,7 +405,7 @@ fn writeColumns(allocator: std.mem.Allocator, comptime Doc: type, build: anytype
     }
 
     const out = try allocator.alignedAlloc(u8, .of(u64), tail);
-    @memcpy(out[0..payload], &DocumentLayout(Doc).prefix);
+    @memcpy(out[0..payload], &ReflectiveTypeWrapper(Doc).prefix);
     @memset(out[payload..], 0);
 
     col_n = 0;

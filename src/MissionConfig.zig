@@ -146,7 +146,7 @@ pub const RuntimeConfig = struct {
 pub const MissionConfig = struct {
     runtime: RuntimeConfig = .{},
     mission_id: MissionId = startup_mission,
-    /// AUTODNA scene catalog for this profile (`@embedFile` path relative to `src/simulator/`).
+    /// Reflective wire scene catalog for this profile (`@embedFile` path relative to `src/simulator/`).
     comptime scene_catalog_embed: []const u8 = "scenes.bin",
 
     // Control tuning copied into mutable runtime state and optionally updated

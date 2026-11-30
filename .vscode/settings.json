@@ -1,0 +1,10 @@
+{
+  "zig.path": "/home/cesar/.local/bin/zig",
+  "zig.zls.path": "/home/cesar/.local/bin/zls",
+  "zig.zls.enabled": "on",
+  "zig.buildOnSaveProvider": "auto",
+  "zig.formattingProvider": "off",
+  "[zig]": {
+    "editor.formatOnSave": false
+  }
+}

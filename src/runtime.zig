@@ -66,9 +66,9 @@ pub fn Vehicle(comptime Robot: type) type {
         fn pollCommands() !void {
             try telemetry.pollControl(io, &config);
             while (telemetry.takeDnaPacket()) |bytes| {
-                if (reflection.matchesDocument(Wire.TeleopDoc, bytes)) {
+                if (reflection.matchesReflective(Wire.TeleopDoc, bytes)) {
                     telemetry.storeTeleopPacket(bytes);
-                } else if (reflection.matchesDocument(Wire.ThrusterDoc, bytes)) {
+                } else if (reflection.matchesReflective(Wire.ThrusterDoc, bytes)) {
                     const decoded = reflection.read(Wire.ThrusterDoc, bytes) catch continue;
                     telemetry.acceptThrusters(io, &config, decoded.values[0..decoded.len]);
                 }

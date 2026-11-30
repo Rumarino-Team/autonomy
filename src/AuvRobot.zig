@@ -1,4 +1,4 @@
-//! AUV control targets, PID history, thruster allocation, and DNA wire documents.
+//! AUV control targets, PID history, thruster allocation, and reflective wire documents.
 const std = @import("std");
 const Auv = @import("Auv.zig");
 const MissionConfig = @import("MissionConfig.zig");
@@ -43,7 +43,7 @@ pub const State = struct {
     seen_objects2d_len: u8 = 0,
 };
 
-/// Control / telemetry AUTODNA documents derived from `State` and `Auv.Frame`.
+/// Control / telemetry reflective wire rows derived from `State` and `Auv.Frame`.
 pub const Wire = struct {
     const Goal = MissionIO.Goal;
     const sensor_fields = [_][]const u8{
@@ -55,13 +55,13 @@ pub const Wire = struct {
     pub const teleop_fields = [_][]const u8{ "teleop_translation", "target_orientation" };
     pub const TeleopWire = reflection.projectRow(State, &teleop_fields);
     pub const TeleopDoc = struct { command: TeleopWire };
-    pub const teleop_schema_hash: u64 = reflection.documentSchemaHash(TeleopDoc);
+    pub const teleop_schema_hash: u64 = reflection.reflectiveSchemaHash(TeleopDoc);
 
     pub const ThrusterDoc = struct {
         len: u8 = 0,
         values: [MissionConfig.thruster_count]f32 = @splat(0),
     };
-    pub const thruster_schema_hash: u64 = reflection.documentSchemaHash(ThrusterDoc);
+    pub const thruster_schema_hash: u64 = reflection.reflectiveSchemaHash(ThrusterDoc);
 
     pub const TelemetryDoc = struct {
         pub const SensorWire = reflection.projectRow(Auv.Frame, &sensor_fields);
@@ -80,7 +80,7 @@ pub const Wire = struct {
         clear_screen: bool = false,
     };
 
-    pub const telemetry_schema_hash: u64 = reflection.documentSchemaHash(TelemetryDoc);
+    pub const telemetry_schema_hash: u64 = reflection.reflectiveSchemaHash(TelemetryDoc);
 
     pub fn emptyTelemetry() TelemetryDoc {
         var sensors = std.mem.zeroes(TelemetryDoc.SensorWire);

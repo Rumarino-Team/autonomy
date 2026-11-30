@@ -47,7 +47,7 @@ pub const scene_catalog_by_profile = struct {
     pub const proteus_hwd = "scenes.bin";
 };
 
-/// Scene AUTODNA bytes embedded at build time for `profile` (`mission_profile` enum tag).
+/// Scene catalog reflective wire bytes embedded at build time for `profile` (`mission_profile` enum tag).
 pub fn sceneCatalogBytes(profile: anytype) []const u8 {
     return switch (profile) {
         .stonefish_sim => alignedEmbed(@embedFile(scene_catalog_by_profile.stonefish_sim)),
@@ -254,11 +254,11 @@ test "embedded robot meshes use local triangle indices" {
     }
 }
 
-test "embedded catalogs match current AUTODNA schema" {
+test "embedded catalogs match current reflective schema" {
     const robots = alignedEmbed(@embedFile("robots.bin"));
     const scenes = alignedEmbed(@embedFile("scenes.bin"));
-    try std.testing.expect(reflection.matchesDocument(RobotCatalog.Wire, robots));
-    try std.testing.expect(reflection.matchesDocument(SceneCatalog.Wire, scenes));
+    try std.testing.expect(reflection.matchesReflective(RobotCatalog.Wire, robots));
+    try std.testing.expect(reflection.matchesReflective(SceneCatalog.Wire, scenes));
     _ = try readCatalog(RobotCatalog, robots);
     _ = try readCatalog(SceneCatalog, scenes);
 }

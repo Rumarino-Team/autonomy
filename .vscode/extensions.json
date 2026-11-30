@@ -1,0 +1,4 @@
+{
+  "recommendations": ["ziglang.vscode-zig"],
+  "unwantedRecommendations": ["tiehuis.zig"]
+}

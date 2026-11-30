@@ -1,4 +1,4 @@
-//! Catalog DNA rows (mostly f32 geometry) and runtime simulator value types.
+//! Catalog wire rows (mostly f32 geometry) and runtime simulator value types.
 const std = @import("std");
 
 pub const ColumnSpan = extern struct {
@@ -156,7 +156,7 @@ pub const Name = struct {
     entity_count: u32,
 };
 
-/// Declared under this name so existing AUTODNA blobs keep the schema type string.
+/// Declared under this name so embedded catalog blobs keep the schema type string.
 const RobotCatalogDoc = struct {
     strings: ColumnSpan = .{},
     refs: ColumnSpan = .{},
@@ -214,7 +214,7 @@ fn CatalogView(comptime Doc: type, comptime Columns: type) type {
         }
     }
     return struct {
-        /// Span row written in the AUTODNA root. Alias keeps the on-disk type name.
+        /// Span row written in the catalog root. Alias keeps the on-disk type name.
         pub const Wire = Doc;
 
         backing: []const u8 = &.{},
@@ -228,10 +228,10 @@ fn CatalogView(comptime Doc: type, comptime Columns: type) type {
     };
 }
 
-/// Zero-copy view of a robot catalog AUTODNA blob (`backing` must outlive the view).
+/// Zero-copy view of a robot catalog reflective blob (`backing` must outlive the view).
 pub const RobotCatalog = CatalogView(RobotCatalogDoc, RobotColumns);
 
-/// Zero-copy view of a scene catalog AUTODNA blob.
+/// Zero-copy view of a scene catalog reflective blob.
 pub const SceneCatalog = CatalogView(SceneCatalogDoc, SceneColumns);
 
 pub const thruster_slots: usize = 8;

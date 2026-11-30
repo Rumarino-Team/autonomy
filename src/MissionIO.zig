@@ -23,7 +23,7 @@ pub const LiveConfigDoc = struct {
     revision: u64,
     config: MissionConfig.MissionConfig,
 };
-pub const live_config_schema_hash = reflection.documentSchemaHash(LiveConfigDoc);
+pub const live_config_schema_hash = reflection.reflectiveSchemaHash(LiveConfigDoc);
 
 pub const RuntimeState = enum(u8) { idle, starting, running, stopping };
 pub const RuntimeResult = enum(u8) { none, completed, stopped, failed };
@@ -80,7 +80,7 @@ pub const MissionCommandRow = struct {
 pub const MissionCommandDoc = struct { command: MissionCommandRow };
 
 pub fn matchesControlDocument(comptime Doc: type, bytes: []const u8) bool {
-    return reflection.matchesDocument(Doc, bytes);
+    return reflection.matchesReflective(Doc, bytes);
 }
 
 pub fn decodeLiveConfig(bytes: []const u8) !LiveConfigPacket {
@@ -807,14 +807,14 @@ pub const Telemetry = struct {
                 };
                 var config_reply_revision: u64 = 0;
                 var config_rejected = false;
-                if (reflection.matchesDocument(RuntimeRequestDoc, message.data)) {
+                if (reflection.matchesReflective(RuntimeRequestDoc, message.data)) {
                     const request = decodeRuntimeRequest(message.data) catch |err| {
                         self.report(err);
                         self.reply(io, current, &message.from, 0, false);
                         continue;
                     };
                     self.acceptRequest(request);
-                } else if (reflection.matchesDocument(LiveConfigDoc, message.data)) {
+                } else if (reflection.matchesReflective(LiveConfigDoc, message.data)) {
                     const packet = decodeLiveConfig(message.data) catch |err| {
                         self.report(err);
                         self.reply(io, current, &message.from, 0, false);
@@ -825,7 +825,7 @@ pub const Telemetry = struct {
                         self.report(err);
                         config_rejected = true;
                     };
-                } else if (reflection.matchesDocument(MissionCommandDoc, message.data)) {
+                } else if (reflection.matchesReflective(MissionCommandDoc, message.data)) {
                     const row = decodeMissionCommand(message.data) catch |err| {
                         self.report(err);
                         self.reply(io, current, &message.from, 0, false);
@@ -833,7 +833,7 @@ pub const Telemetry = struct {
                     };
                     self.queueMission(missionCommandFromRow(row));
                     continue;
-                } else if (reflection.dnaSectionHash(message.data) != null) {
+                } else if (reflection.schemaSectionHash(message.data) != null) {
                     self.storeDnaPacket(message.data);
                     continue;
                 } else {
@@ -887,7 +887,7 @@ test "telemetry sender round trip" {
     const frame = Sample{ .row = .{ .depth = 1.25, .flag = true } };
     var storage: [4096]u8 align(8) = undefined;
     const encoded = try encodeTelemetryFrame(&storage, frame);
-    try std.testing.expectEqual(comptime reflection.documentSchemaHash(Sample), reflection.dnaSectionHash(encoded).?);
+    try std.testing.expectEqual(comptime reflection.reflectiveSchemaHash(Sample), reflection.schemaSectionHash(encoded).?);
     const decoded = try decodeTelemetryFrame(Sample, encoded);
     try std.testing.expectEqual(frame.row.depth, decoded.row.depth);
     try std.testing.expect(decoded.row.flag);
@@ -904,7 +904,7 @@ test "telemetry rejects a different schema with the same row layout" {
     const ViewerDoc = struct { row: ViewerRow };
     var storage: [4096]u8 = undefined;
     const encoded = try encodeTelemetryFrame(&storage, SenderDoc{ .row = .{ .depth = 2.5, .flag = true } });
-    try std.testing.expect(reflection.dnaSectionHash(encoded) != comptime reflection.documentSchemaHash(ViewerDoc));
+    try std.testing.expect(reflection.schemaSectionHash(encoded) != comptime reflection.reflectiveSchemaHash(ViewerDoc));
     try std.testing.expectError(error.UnsupportedAbiVersion, decodeTelemetryFrame(ViewerDoc, encoded));
 }
 
