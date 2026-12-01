@@ -3,8 +3,8 @@
 // Init uses RIGHT_HANDED_Z_UP_X_FWD (ROS: X forward, Y left, Z up); points and attitudes
 // are converted into the autonomy frame below.
 //
-// Edit the kZed* constants below. Telemetry udp defaults to 127.0.0.1:5600;
-// viewer video stream defaults to 127.0.0.1:5610 (even port, uses the next port too).
+// Edit the kZed* and kVideo* constants below. Telemetry udp defaults to 127.0.0.1:5600.
+// Live video: build with -Dzed-rtp and set AUV_VIDEO_RTP_DEST=<viewer ip>:5612.
 
 #include "../../include/auv.h"
 #include <exception>
@@ -32,18 +32,21 @@ static void sensor_close();
 #include <thread>
 
 #ifdef AUV_STANDARD_RTP
-#include "rtp_relay.hpp"
-#if ZED_SDK_MAJOR_VERSION < 5 || (ZED_SDK_MAJOR_VERSION == 5 && ZED_SDK_MINOR_VERSION < 4)
-#error "-Dzed-rtp requires ZED SDK 5.4 or newer for encoded packet access"
-#endif
-static bool rtp_relay_enabled = false;
+#include "video_sender.hpp"
+static constexpr int kVideoEveryNthFrame = 1;  // 1 = every camera frame (30 fps), 3 = 10 fps
+static constexpr bool kVideoBothEyes = false;  // false = left eye only, true = left|right side by side
+static constexpr int kVideoMaxHeight = 720;    // larger camera images are shrunk to this height for the video
+static constexpr int kVideoBitrateKbps = kVideoBothEyes ? 14000 : 8000;
+static bool video_sending = false;
+static uint64_t video_frame_count = 0;
+static sl::Mat video_image;
+static sl::Resolution video_size;
 #endif
 
 struct Config {
   const char *onnx;
   const char *svo;
   const char *record;
-  int stream_port;
   sl::RESOLUTION resolution;
   int fps;
   bool log_classes;
@@ -69,10 +72,9 @@ static constexpr const char *kZedOnnx = "yolov8n.onnx";
 static constexpr const char *kZedSvo = ""; // svo replay path instead of live camera
 static constexpr const char *kZedRecord = ""; // onboard svo2 recording path; empty = off
 static constexpr int kZedFps = 30;
-static constexpr int kZedStreamPort = 5610; // 0 = off
 static constexpr bool kLogCls = false;
 static constexpr bool kZedMetrics = false;
-static constexpr sl::RESOLUTION kZedResolution = sl::RESOLUTION::HD720;
+static constexpr sl::RESOLUTION kZedResolution = sl::RESOLUTION::AUTO; // HD1200 on ZED X cameras, HD720 on ZED 2i
 static constexpr auto kFrameTimeout = std::chrono::seconds(1);
 static constexpr auto kFrameRetryInterval = std::chrono::milliseconds(1);
 static constexpr uint32_t kZedFrameGrabError = 0x1000;
@@ -143,44 +145,19 @@ static void sensor_init(void) {
       detection_enabled = false;
     }
 
-    const char *rtp_dest = std::getenv("AUV_VIDEO_RTP_DEST");
-    bool standard_rtp = rtp_dest && *rtp_dest;
-#ifndef AUV_STANDARD_RTP
-    if (standard_rtp) {
-      std::fputs("[rtp] AUV_VIDEO_RTP_DEST requires a build with -Dzed-rtp\n", stderr);
-      standard_rtp = false;
-    }
-#endif
-    if (config.stream_port) {
-      sl::RuntimeParameters warmup;
-      warmup.measure3D_reference_frame = sl::REFERENCE_FRAME::WORLD;
-      if (zed.grab(warmup) != sl::ERROR_CODE::SUCCESS)
-        std::fputs("[zed] warning: warmup grab before streaming failed\n", stderr);
-
-      sl::StreamingParameters stream;
-      // The standard relay uses H264 for broad receiver compatibility.
-      stream.codec = standard_rtp ? sl::STREAMING_CODEC::H264 : sl::STREAMING_CODEC::H265;
-      stream.port = static_cast<unsigned short>(config.stream_port);
-      stream.chunk_size = 1400;
-      stream.adaptative_bitrate = true;
-      auto stream_err = zed.enableStreaming(stream);
-      if (stream_err != sl::ERROR_CODE::SUCCESS && !standard_rtp) {
-        zed.disableStreaming();
-        stream.codec = sl::STREAMING_CODEC::H264;
-        stream_err = zed.enableStreaming(stream);
-      }
-      if (stream_err != sl::ERROR_CODE::SUCCESS) {
-        std::fprintf(stderr, "[zed] warning: streaming on port %d failed: %s\n",
-                     config.stream_port, sl::toString(stream_err).c_str());
-      } else {
-        std::fprintf(stderr, "[zed] streaming on port %d (%s)\n", config.stream_port,
-                     stream.codec == sl::STREAMING_CODEC::H264 ? "H264" : "H265");
+    const char *video_dest = std::getenv("AUV_VIDEO_RTP_DEST");
+    if (video_dest && *video_dest) {
 #ifdef AUV_STANDARD_RTP
-        if (standard_rtp) rtp_relay_enabled = rtp_relay_start(rtp_dest);
+      const sl::Resolution eye = zed.getCameraInformation().camera_configuration.resolution;
+      const size_t height = std::min<size_t>(eye.height, kVideoMaxHeight);
+      const size_t eye_width = eye.width * height / eye.height / 2 * 2;  // keep the aspect, even for x264
+      video_size = sl::Resolution(eye_width * (kVideoBothEyes ? 2 : 1), height);
+      video_sending = video_sender_start(video_dest, static_cast<int>(video_size.width),
+                                         static_cast<int>(video_size.height),
+                                         config.fps / kVideoEveryNthFrame, kVideoBitrateKbps);
+#else
+      std::fputs("[video] AUV_VIDEO_RTP_DEST requires a build with -Dzed-rtp\n", stderr);
 #endif
-      }
-    } else if (standard_rtp) {
-      std::fputs("[rtp] standard relay requires the ZED stream encoder to be enabled\n", stderr);
     }
 
     if (config.metrics)
@@ -232,12 +209,13 @@ static void sensor_read(AuvFrame *frame) {
 
   case sl::ERROR_CODE::SUCCESS: {
 #ifdef AUV_STANDARD_RTP
-    if (rtp_relay_enabled) {
-      sl::EncodedStreamPacket packet;
-      if (zed.retrieveEncodedStreamPacket(packet, sl::ENCODED_STREAM_SOURCE::SENDING) == sl::ERROR_CODE::SUCCESS &&
-          packet.codec == sl::STREAMING_CODEC::H264)
-        rtp_relay_submit(packet.data, packet.size, packet.is_keyframe);
-    }
+    if (video_sending && video_frame_count++ % kVideoEveryNthFrame == 0 &&
+        zed.retrieveImage(video_image, kVideoBothEyes ? sl::VIEW::SIDE_BY_SIDE : sl::VIEW::LEFT,
+                          sl::MEM::CPU, video_size) == sl::ERROR_CODE::SUCCESS)
+      video_sending = video_sender_submit(video_image.getPtr<sl::uchar1>(sl::MEM::CPU),
+                                          video_image.getStepBytes(sl::MEM::CPU),
+                                          static_cast<int>(video_image.getWidth()),
+                                          static_cast<int>(video_image.getHeight()));
 #endif
     const uint64_t frame_start = config.metrics ? now_ns() : 0;
     tracking = zed.getPosition(pose, sl::REFERENCE_FRAME::WORLD);
@@ -386,15 +364,16 @@ static void sensor_read(AuvFrame *frame) {
 
 static void sensor_close(void) {
 #ifdef AUV_STANDARD_RTP
-  rtp_relay_enabled = false;
-  rtp_relay_stop();
+  video_sending = false;
+  video_frame_count = 0;
+  video_sender_stop();
+  video_image.free();
 #endif
 
   if (zed_open) {
     zed_open = false;
     try {
       zed.disableRecording();
-      zed.disableStreaming();
       zed.close();
     } catch (...) {
       std::fputs("[zed] camera close failed\n", stderr);
@@ -428,7 +407,6 @@ static Config load_config() {
   config.svo = kZedSvo;
   config.record = kZedRecord;
   config.fps = kZedFps;
-  config.stream_port = kZedStreamPort;
   if (config.fps == 0) throw std::runtime_error("kZedFps must be positive");
   config.log_classes = kLogCls;
   config.metrics = kZedMetrics;
