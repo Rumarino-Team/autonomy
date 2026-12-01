@@ -65,6 +65,13 @@ fn panel(r: Rect) void {
 fn text(font: rl.Font, s: [:0]const u8, x: f32, y: f32, size: f32, c: rl.Color) void {
     rl.drawTextEx(font, s, .{ .x = x, .y = y }, size * font_scale, 0.15 * font_scale, c);
 }
+fn pidInfoText(d: Data, s: [:0]const u8, x: f32, y: f32, width: f32, tint: rl.Color) void {
+    const size = 10 * font_scale;
+    const spacing = 0.15 * font_scale;
+    const measured = rl.measureTextEx(d.font, s, size, spacing);
+    const fit = if (d.workspace == .pid_tuner) @min(@as(f32, 1), width / @max(1, measured.x)) else 1;
+    rl.drawTextEx(d.font, s, .{ .x = x, .y = y }, size * fit, spacing * fit, tint);
+}
 fn title(font: rl.Font, s: [:0]const u8, r: Rect) void {
     text(font, s, r.x + 14, r.y + 12, 13, muted);
 }
@@ -259,16 +266,24 @@ pub const Layout = struct {
         return rect(r.x + 8, r.y + 38, r.width - 16, r.height - 46);
     }
 
-    pub fn pidRect(self: Layout, index: usize) Rect {
-        const a = self.gains;
+    pub fn pidPanel(self: Layout, workspace: Workspace) Rect {
+        return if (workspace == .pid_tuner) self.panel_c else self.gains;
+    }
+
+    pub fn pidRect(self: Layout, workspace: Workspace, index: usize) Rect {
+        const a = self.pidPanel(workspace);
         const left: f32 = 30;
         const gap: f32 = 5;
-        const cell = (a.width - left - 12 - 5 * gap) / 6;
-        const row = @min(@as(f32, 58), (a.height - 145) / 3);
-        return rect(a.x + left + @as(f32, @floatFromInt(index % 6)) * (cell + gap), a.y + 82 + @as(f32, @floatFromInt(index / 6)) * row, cell, 23);
+        const grid_width = if (workspace == .pid_tuner) a.width * 0.62 else a.width;
+        const cell = (grid_width - left - 12 - 5 * gap) / 6;
+        const row = if (workspace == .pid_tuner) @as(f32, 35) else @min(@as(f32, 58), (a.height - 145) / 3);
+        const top: f32 = if (workspace == .pid_tuner) 70 else 82;
+        return rect(a.x + left + @as(f32, @floatFromInt(index % 6)) * (cell + gap), a.y + top + @as(f32, @floatFromInt(index / 6)) * row, cell, 23);
     }
-    pub fn resetPidRect(self: Layout) Rect {
-        return rect(self.gains.x + self.gains.width - 132, self.gains.y + 8, 120, 25);
+    pub fn resetPidRect(self: Layout, workspace: Workspace) Rect {
+        const a = self.pidPanel(workspace);
+        const width: f32 = if (workspace == .pid_tuner) 230 else 120;
+        return rect(a.x + a.width - width - 12, a.y + 8, width, 25);
     }
     pub fn dropdownRect(self: Layout) Rect {
         return rect(self.controls.x + 12, self.controls.y + 38, self.controls.width - 108, 30);
@@ -562,30 +577,7 @@ fn dashboard(d: Data) void {
         text(d.font, "Configured mission running", p.x + 12, p.y + 120, 12, white);
         text(d.font, "Mission step is shown in measurements", p.x + 12, p.y + 142, 10, muted);
     }
-    const g = l.gains;
-    panel(g);
-    title(d.font, "ODOMETRY PID TUNING", g);
-    text(d.font, "Immediate updates  |  drag or Z / X", g.x + 12, g.y + 34, 10, amber);
-    button(d.font, l.resetPidRect(), "RESET ALL TO ZERO", d.telemetry_status == .live);
-    for (0..6) |axis| {
-        const r = l.pidRect(axis);
-        text(d.font, axis_names[axis], r.x + 2, r.y - 18, 10, muted);
-    }
-    for (0..18) |i| {
-        const r = l.pidRect(i);
-        if (i % 6 == 0) text(d.font, groups[i / 6], g.x + 10, r.y + 4, 12, teal);
-        box(r, surface);
-        rl.drawRectangleLinesEx(r, 1, if (i == d.tune_selection) teal else border);
-        text(d.font, if (d.telemetry_status == .live) rl.textFormat("%.2f", .{@as(f64, gain(d, i))}) else "--", r.x + 4, r.y + 5, 11, white);
-        box(rect(r.x, r.y + r.height - 2, r.width * if (d.telemetry_status == .live) std.math.clamp(gain(d, i) / gain_max[i / 6], 0, 1) else 0, 2), teal);
-    }
-    if (d.telemetry_status == .live) {
-        text(d.font, rl.textFormat("Position error (m): %+.2f  %+.2f  %+.2f", .{ @as(f64, d.frame.translation_error[0]), @as(f64, d.frame.translation_error[1]), @as(f64, d.frame.translation_error[2]) }), g.x + 12, g.y + g.height - 90, 10, muted);
-        text(d.font, rl.textFormat("Attitude error: %+.2f  %+.2f  %+.2f", .{ @as(f64, d.frame.attitude_error[0]), @as(f64, d.frame.attitude_error[1]), @as(f64, d.frame.attitude_error[2]) }), g.x + 12, g.y + g.height - 72, 10, muted);
-    }
-    const footer_y = g.y + g.height - 46;
-    text(d.font, if (d.telemetry_status == .live) rl.textFormat("Selected %s / %s   Requested %.2f", .{ groups[d.tune_selection / 6].ptr, axis_names[d.tune_selection % 6].ptr, @as(f64, gain(d, d.tune_selection)) }) else "Requested gains unavailable", g.x + 12, footer_y, 10, white);
-    text(d.font, if (d.telemetry_status == .live) rl.textFormat("Observed %.2f  |  receipt unconfirmed  |  Runtime: direct control", .{@as(f64, observedGain(d, d.tune_selection))}) else "Telemetry unavailable; tuning disabled", g.x + 12, footer_y + 18, 10, muted);
+    pidControls(d);
     if (d.dropdown_open) {
         const modes = @typeInfo(IO.CompiledConfig.MissionId).@"enum".field_names;
         for (modes, 0..) |_, i| {
@@ -594,13 +586,44 @@ fn dashboard(d: Data) void {
         }
     }
 }
+fn pidControls(d: Data) void {
+    const l = d.layout;
+    const g = l.pidPanel(d.workspace);
+    panel(g);
+    title(d.font, "ODOMETRY PID TUNING", g);
+    text(d.font, "Immediate updates  |  drag or Z / X", g.x + 12, g.y + 34, 10, amber);
+    button(d.font, l.resetPidRect(d.workspace), "RESET ALL TO ZERO", d.telemetry_status == .live);
+    for (0..6) |axis| {
+        const r = l.pidRect(d.workspace, axis);
+        text(d.font, axis_names[axis], r.x + 2, r.y - 18, 10, muted);
+    }
+    for (0..18) |i| {
+        const r = l.pidRect(d.workspace, i);
+        if (i % 6 == 0) text(d.font, groups[i / 6], g.x + 10, r.y + 4, 12, teal);
+        box(r, surface);
+        rl.drawRectangleLinesEx(r, 1, if (i == d.tune_selection) teal else border);
+        text(d.font, if (d.telemetry_status == .live) rl.textFormat("%.2f", .{@as(f64, gain(d, i))}) else "--", r.x + 4, r.y + 5, 11, white);
+        box(rect(r.x, r.y + r.height - 2, r.width * if (d.telemetry_status == .live) std.math.clamp(gain(d, i) / gain_max[i / 6], 0, 1) else 0, 2), teal);
+    }
+    const info_x = if (d.workspace == .pid_tuner) g.x + g.width * 0.62 + 12 else g.x + 12;
+    const info_y = if (d.workspace == .pid_tuner) g.y + 70 else g.y + g.height - 90;
+    const info_width = g.x + g.width - 12 - info_x;
+    const info_step: f32 = if (d.workspace == .pid_tuner) 23 else 18;
+    if (d.telemetry_status == .live) {
+        pidInfoText(d, rl.textFormat("Position error (m): %+.2f  %+.2f  %+.2f", .{ @as(f64, d.frame.translation_error[0]), @as(f64, d.frame.translation_error[1]), @as(f64, d.frame.translation_error[2]) }), info_x, info_y, info_width, muted);
+        pidInfoText(d, rl.textFormat("Attitude error: %+.2f  %+.2f  %+.2f", .{ @as(f64, d.frame.attitude_error[0]), @as(f64, d.frame.attitude_error[1]), @as(f64, d.frame.attitude_error[2]) }), info_x, info_y + info_step, info_width, muted);
+    }
+    const footer_y = if (d.workspace == .pid_tuner) info_y + 2 * info_step else g.y + g.height - 46;
+    pidInfoText(d, if (d.telemetry_status == .live) rl.textFormat("Selected %s / %s   Requested %.2f", .{ groups[d.tune_selection / 6].ptr, axis_names[d.tune_selection % 6].ptr, @as(f64, gain(d, d.tune_selection)) }) else "Requested gains unavailable", info_x, footer_y, info_width, white);
+    pidInfoText(d, if (d.telemetry_status == .live) rl.textFormat("Observed %.2f  |  receipt unconfirmed  |  Runtime: direct control", .{@as(f64, observedGain(d, d.tune_selection))}) else "Telemetry unavailable; tuning disabled", info_x, footer_y + info_step, info_width, muted);
+}
 fn pidTuner(d: Data) void {
     panel(d.layout.panel_a);
     for (0..error_plot_names.len) |index| errorPlot(d, errorPlotRect(d.layout.panel_a, index), index);
     // title(d.font, "PANEL A", d.layout.panel_a);
     // panel(d.layout.panel_b);
     // title(d.font, "PANEL B", d.layout.panel_b);
-    panel(d.layout.panel_c);
+    pidControls(d);
     // title(d.font, "PANEL C", d.layout.panel_c);
 }
 pub fn draw(d: Data) void {
@@ -645,12 +668,20 @@ test "workspace layouts stay within supported window sizes" {
         try std.testing.expectApproxEqAbs(l.panel_c.width, l.content.width, 0.001);
         try std.testing.expectApproxEqAbs(usable_height - l.panel_a.height, l.panel_c.height, 0.001);
         try std.testing.expectApproxEqAbs(l.panel_c.y + l.panel_c.height, l.content.y + l.content.height, 0.001);
-        for (0..18) |i| {
-            const r = l.pidRect(i);
-            try std.testing.expect(r.x >= l.gains.x and r.y >= l.gains.y);
-            try std.testing.expect(r.x + r.width <= l.gains.x + l.gains.width);
-            try std.testing.expect(r.y + r.height + 16 <= l.gains.y + l.gains.height);
-            if (i % 6 != 0) try std.testing.expect(l.pidRect(i - 1).x + l.pidRect(i - 1).width <= r.x);
+        for ([_]Workspace{ .runtime, .pid_tuner }) |workspace| {
+            const bounds = l.pidPanel(workspace);
+            for (0..18) |i| {
+                const r = l.pidRect(workspace, i);
+                try std.testing.expect(r.x >= bounds.x and r.y >= bounds.y);
+                try std.testing.expect(r.x + r.width <= bounds.x + bounds.width);
+                try std.testing.expect(r.y + r.height <= bounds.y + bounds.height);
+                if (i % 6 != 0) try std.testing.expect(l.pidRect(workspace, i - 1).x + l.pidRect(workspace, i - 1).width <= r.x);
+                if (i >= 6) try std.testing.expect(l.pidRect(workspace, i - 6).y + l.pidRect(workspace, i - 6).height <= r.y);
+            }
+            const reset = l.resetPidRect(workspace);
+            try std.testing.expect(reset.x >= bounds.x and reset.y >= bounds.y);
+            try std.testing.expect(reset.x + reset.width <= bounds.x + bounds.width);
+            try std.testing.expect(reset.y + reset.height <= bounds.y + bounds.height);
         }
     }
 }

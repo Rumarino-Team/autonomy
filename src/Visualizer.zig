@@ -214,6 +214,7 @@ pub fn tick(self: *Self, input: Input) !Actions {
     if (rl.isKeyPressed(.equal) or rl.isKeyPressed(.kp_add)) self.font_percent = ui.adjustFontPercent(self.font_percent, 5);
     if (rl.isKeyPressed(.minus) or rl.isKeyPressed(.kp_subtract)) self.font_percent = ui.adjustFontPercent(self.font_percent, -5);
     if (rl.isKeyPressed(.zero)) self.font_percent = ui.default_font_percent;
+    const previous_workspace = self.workspace;
     if (self.runtime_panel.editing == null and rl.isKeyPressed(.one)) self.workspace = .runtime;
     if (self.runtime_panel.editing == null and rl.isKeyPressed(.two)) self.workspace = .settings;
     if (self.runtime_panel.editing == null and rl.isKeyPressed(.three)) self.workspace = .pid_tuner;
@@ -245,6 +246,7 @@ pub fn tick(self: *Self, input: Input) !Actions {
             }
         }
     }
+    if (self.workspace != previous_workspace) self.pid_drag = null;
     const view3d = layout.sceneContent(.runtime);
     const next_w: i32 = @max(1, @as(i32, @intFromFloat(view3d.width)));
     const next_h: i32 = @max(1, @as(i32, @intFromFloat(view3d.height)));
@@ -370,7 +372,8 @@ pub fn tick(self: *Self, input: Input) !Actions {
         actions.teleop = MissionIO.teleopCommand(self.translation, self.orientation);
     }
 
-    if (!self.mission_control and focused) {
+    const tuning_focused = focused or (rl.isWindowFocused() and self.workspace == .pid_tuner);
+    if (tuning_focused and (!self.mission_control or self.workspace == .pid_tuner)) {
         if (rl.isKeyPressed(.q)) {
             self.tune_selection = (self.tune_selection + tune_names.len - 1) % tune_names.len;
         }
@@ -380,24 +383,24 @@ pub fn tick(self: *Self, input: Input) !Actions {
     }
 
     var tune_changed = false;
-    if (focused and self.runtime_panel.synchronized() and rl.isMouseButtonPressed(.left) and rl.checkCollisionPointRec(rl.getMousePosition(), layout.resetPidRect())) {
+    if (tuning_focused and self.runtime_panel.synchronized() and rl.isMouseButtonPressed(.left) and rl.checkCollisionPointRec(rl.getMousePosition(), layout.resetPidRect(self.workspace))) {
         for (0..tune_names.len) |i| tuningValue(&self.config_packet, i).* = 0;
         tune_changed = true;
     }
-    if (focused and rl.isMouseButtonPressed(.left)) {
+    if (tuning_focused and rl.isMouseButtonPressed(.left)) {
         const mouse = rl.getMousePosition();
         for (0..tune_names.len) |index| {
-            if (rl.checkCollisionPointRec(mouse, layout.pidRect(index))) {
+            if (rl.checkCollisionPointRec(mouse, layout.pidRect(self.workspace, index))) {
                 self.tune_selection = index;
                 self.pid_drag = index;
                 break;
             }
         }
     }
-    if (!focused or !rl.isMouseButtonDown(.left)) self.pid_drag = null;
+    if (!tuning_focused or !rl.isMouseButtonDown(.left)) self.pid_drag = null;
     if (self.pid_drag) |index| {
         if (now - self.last_tune_adjust >= tune_period) {
-            const value = pidSliderValue(index, rl.getMousePosition().x, layout);
+            const value = pidSliderValue(index, rl.getMousePosition().x, layout, self.workspace);
             const target = tuningValue(&self.config_packet, index);
             if (@abs(target.* - value) > 1e-5) {
                 target.* = value;
@@ -406,7 +409,7 @@ pub fn tick(self: *Self, input: Input) !Actions {
             }
         }
     }
-    if (focused and now - self.last_tune_adjust >= tune_period) {
+    if (tuning_focused and now - self.last_tune_adjust >= tune_period) {
         var delta: f32 = 0;
         if (rl.isKeyDown(.z)) delta -= tune_step;
         if (rl.isKeyDown(.x)) delta += tune_step;
@@ -596,10 +599,22 @@ fn tuningValue(packet: *MissionIO.LiveConfigPacket, index: usize) *f32 {
     };
 }
 
-fn pidSliderValue(index: usize, mouse_x: f32, layout: ui.Layout) f32 {
-    const rect = layout.pidRect(index);
+fn pidSliderValue(index: usize, mouse_x: f32, layout: ui.Layout, workspace: ui.Workspace) f32 {
+    const rect = layout.pidRect(workspace, index);
     const ratio = std.math.clamp((mouse_x - rect.x) / rect.width, 0, 1);
     return ratio * pid_slider_max[index / 6];
+}
+
+test "PID sliders use the active workspace bounds" {
+    const layout = ui.Layout.init(1000, 700, false);
+    for ([_]ui.Workspace{ .runtime, .pid_tuner }) |workspace| {
+        for ([_]usize{ 0, 6, 12 }) |index| {
+            const rect = layout.pidRect(workspace, index);
+            try std.testing.expectApproxEqAbs(@as(f32, 0), pidSliderValue(index, rect.x - 1, layout, workspace), 0.001);
+            try std.testing.expectApproxEqAbs(pid_slider_max[index / 6] / 2, pidSliderValue(index, rect.x + rect.width / 2, layout, workspace), 0.001);
+            try std.testing.expectApproxEqAbs(pid_slider_max[index / 6], pidSliderValue(index, rect.x + rect.width + 1, layout, workspace), 0.001);
+        }
+    }
 }
 
 fn emptyTelemetry() MissionIO.TelemetryFrame {
