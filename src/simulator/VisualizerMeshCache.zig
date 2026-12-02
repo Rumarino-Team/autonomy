@@ -2,10 +2,11 @@
 const std = @import("std");
 const rl = @import("raylib");
 const Scene = @import("Scene.zig");
-const database = @import("database.zig");
-const types = @import("types.zig");
-const abi = @import("abi.zig");
-const S = @import("support.zig");
+const abi = @import("Abi.zig");
+const runtime = abi.runtime;
+const compile = abi.compile;
+const sim = @import("support.zig");
+const math = @import("../math.zig");
 
 const max_index_vertices = std.math.maxInt(u16);
 
@@ -18,11 +19,20 @@ pub const VisualizerMeshCache = struct {
         errdefer deinitEntries(allocator, list.items);
 
         for (scene.objects, 0..) |slot, body_index| {
-            const entity = database.entity(slot);
-            const collider_count = database.rna.owned(slot.colliders, slot.slot);
+            const entity = slot.body();
+            const collider_head = slot.body().collider_children;
+            const collider_count: usize = @intCast(collider_head.count);
             for (0..collider_count) |ki| {
-                const collider = database.rna.ownedAt(slot.colliders, slot.slot, ki);
-                const shape = database.shapeFrom(slot, collider);
+                const collider = compile.childAt(compile.Collider, slot.colliders, slot.link_head_references, collider_head, ki);
+                const shape: runtime.Shape = switch (collider.shape) {
+                    .box => .box,
+                    .sphere => .sphere,
+                    .cylinder => .cylinder,
+                    .mesh => .{ .mesh = .{
+                        .positions = compile.rna.vec3s(slot.positions, collider.vertex_start, collider.vertex_count),
+                        .triangles = compile.rna.triangles(slot.triangle_indices, collider.triangle_start, collider.triangle_count),
+                    } },
+                };
                 const entry = makeEntry(allocator, shape, collider, entity.cls, body_index) catch |err| switch (err) {
                     error.MeshTooLarge => {
                         std.log.warn("embedded visualizer skipped a collider mesh ({s})", .{@errorName(err)});
@@ -43,13 +53,13 @@ pub const VisualizerMeshCache = struct {
         self.* = undefined;
     }
 
-    pub fn draw(self: *const VisualizerMeshCache, bodies: []const abi.BodyState) void {
+    pub fn draw(self: *const VisualizerMeshCache, bodies: []const runtime.BodyState) void {
         if (bodies.len == 0) return;
         for (self.entries) |entry| {
             if (entry.body_index >= bodies.len) continue;
             const body = bodies[entry.body_index];
-            const collider_pose = database.poseOf(entry.collider_pos, entry.collider_quat);
-            const world = S.compose(S.bodyPose(body), collider_pose);
+            const collider_pose: runtime.Pose = .{ .pos = sim.fromAbi3(entry.collider_pos), .quat = sim.fromAbi4(entry.collider_quat) };
+            const world = sim.poseCompose(sim.bodyPose(body), collider_pose);
             const transform = poseMatrix(world);
             rl.drawMesh(entry.mesh, entry.material, transform);
         }
@@ -58,7 +68,7 @@ pub const VisualizerMeshCache = struct {
 
 pub const DrawContext = struct {
     cache: *VisualizerMeshCache,
-    bodies: []const abi.BodyState = &.{},
+    bodies: []const runtime.BodyState = &.{},
 };
 
 pub fn drawEmbedded(ctx: *const anyopaque) void {
@@ -89,8 +99,8 @@ fn deinitEntries(allocator: std.mem.Allocator, entries: []Entry) void {
 
 fn makeEntry(
     _: std.mem.Allocator,
-    shape: types.Shape,
-    collider: *const database.Collider,
+    shape: runtime.Shape,
+    collider: *const compile.Collider,
     cls: u32,
     body_index: usize,
 ) !Entry {
@@ -116,8 +126,8 @@ fn makeEntry(
 }
 
 fn uploadTriangleMesh(
-    positions: []const abi.Vec3,
-    triangles: []const types.Triangle,
+    positions: []const compile.Vec3f,
+    triangles: []const compile.Triangle,
 ) !rl.Mesh {
     if (positions.len > max_index_vertices) return error.MeshTooLarge;
     const verts = try cpu_allocator.alloc(f32, positions.len * 3);
@@ -150,15 +160,15 @@ fn entityColor(body_index: usize, cls: u8) rl.Color {
     return rl.colorFromHSV(@floatFromInt((@as(u16, cls) * 47) % 360), 0.75, 0.95);
 }
 
-fn toRay(v: types.Vec3) rl.Vector3 {
+fn toRay(v: runtime.Vec3) rl.Vector3 {
     return .{ .x = @floatCast(v[0]), .y = @floatCast(-v[2]), .z = @floatCast(-v[1]) };
 }
 
-fn poseMatrix(pose: types.Pose) rl.Matrix {
+fn poseMatrix(pose: runtime.Pose) rl.Matrix {
     const t = toRay(pose.pos);
-    const x = toRay(S.rotate(pose.quat, .{ 1, 0, 0 }));
-    const y = toRay(S.rotate(pose.quat, .{ 0, 1, 0 }));
-    const z = toRay(S.rotate(pose.quat, .{ 0, 0, 1 }));
+    const x = toRay(math.quaternionRotate(pose.quat, .{ 1, 0, 0 }));
+    const y = toRay(math.quaternionRotate(pose.quat, .{ 0, 1, 0 }));
+    const z = toRay(math.quaternionRotate(pose.quat, .{ 0, 0, 1 }));
     return .{
         .m0 = x.x,
         .m4 = y.x,

@@ -4,35 +4,6 @@ pub fn build(b: *std.Build) !void {
     const target = b.standardTargetOptions(.{});
 
     const optimize = b.standardOptimizeOption(.{});
-    const sim_types = b.createModule(.{
-        .root_source_file = b.path("src/simulator/types.zig"),
-        .target = b.graph.host,
-    });
-    const blend_file = b.createModule(.{
-        .root_source_file = b.path("src/simulator/BlendFile.zig"),
-        .target = b.graph.host,
-        .imports = &.{.{ .name = "types", .module = sim_types }},
-    });
-    const mesh_export_codec = b.createModule(.{
-        .root_source_file = b.path("src/simulator/MeshExportCodec.zig"),
-        .target = b.graph.host,
-        .imports = &.{.{ .name = "types", .module = sim_types }},
-    });
-    const export_mesh = b.addExecutable(.{
-        .name = "export_mesh",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("tools/export_mesh/main.zig"),
-            .target = b.graph.host,
-            .optimize = .ReleaseSafe,
-            .imports = &.{
-                .{ .name = "blend_file", .module = blend_file },
-                .{ .name = "mesh_export_codec", .module = mesh_export_codec },
-            },
-        }),
-    });
-    const install_export_mesh = b.addInstallArtifact(export_mesh, .{});
-    const export_mesh_step = b.step("export-mesh", "Export one Blender object mesh to a .meshbin file");
-    export_mesh_step.dependOn(&install_export_mesh.step);
 
     const cxx = b.option([]const u8, "cxx", "System C++ compiler") orelse "g++";
     const zed_prefix = b.option([]const u8, "zed-prefix", "ZED SDK install prefix") orelse "/usr/local/zed";
