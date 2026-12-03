@@ -5,15 +5,12 @@ pub fn build(b: *std.Build) !void {
 
     const optimize = b.standardOptimizeOption(.{});
 
-    const raylib_c = b.dependency("raylib", .{ .raygui = false });
-    const raylib_artifact = raylib_c.artifact("raylib");
-    const raylib = b.createModule(.{
-        .root_source_file = b.path("vendor/raylib-zig/raylib.zig"),
+    const raylib_dep = b.dependency("raylib_zig", .{
         .target = target,
         .optimize = optimize,
-        .link_libc = true,
     });
-    raylib.linkLibrary(raylib_artifact);
+    const raylib = raylib_dep.module("raylib");
+    const raylib_artifact = raylib_dep.artifact("raylib");
 
     const cxx = b.option([]const u8, "cxx", "System C++ compiler") orelse "g++";
     const zed_prefix = b.option([]const u8, "zed-prefix", "ZED SDK install prefix") orelse "/usr/local/zed";
@@ -111,6 +108,7 @@ pub fn build(b: *std.Build) !void {
         .link_libc = true,
         .imports = &.{.{ .name = "raylib", .module = raylib }},
     });
+    visualizer.addOptions("build_options", build_options);
     visualizer.addIncludePath(b.path("include"));
     visualizer.linkLibrary(raylib_artifact);
     const viewer_mod = b.createModule(.{
