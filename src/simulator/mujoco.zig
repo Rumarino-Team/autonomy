@@ -1,11 +1,12 @@
 //! MuJoCo backend owns the engine handles and borrows its scene.
 const std = @import("std");
 const mj = @import("mujoco_c");
-const types = @import("types.zig");
-const abi = @import("abi.zig");
+const abi = @import("Abi.zig");
+const runtime = abi.runtime;
+const compile = abi.compile;
 const Scene = @import("Scene.zig");
-const database = @import("database.zig");
-const S = @import("support.zig");
+const sim = @import("support.zig");
+const math = @import("../math.zig");
 
 pub const MujocoBackend = @This();
 
@@ -14,8 +15,8 @@ allocator: std.mem.Allocator,
 model: ?*mj.mjModel = null,
 data: ?*mj.mjData = null,
 body_ids: []c_int = &.{},
-states: []abi.BodyState = &.{},
-contacts: std.ArrayList(abi.Contact) = .empty,
+states: []runtime.BodyState = &.{},
+contacts: std.ArrayList(runtime.Contact) = .empty,
 
 pub fn deinit(self: *MujocoBackend) void {
     if (self.data) |data| mj.mj_deleteData(data);
@@ -28,7 +29,7 @@ pub fn deinit(self: *MujocoBackend) void {
 
 fn externalId(self: *const MujocoBackend, engine_id: c_int) u32 {
     for (self.body_ids, self.source.objects) |id, slot| {
-        if (id == engine_id) return database.entity(slot).id;
+        if (id == engine_id) return slot.body().id;
     }
     return std.math.maxInt(u32);
 }
@@ -46,12 +47,12 @@ fn refresh(self: *MujocoBackend) !void {
         var velocity: [6]f64 = undefined;
         mj.mj_objectVelocity(m, d, mj.mjOBJ_BODY, @intCast(id), &velocity, 0);
         state.* = .{
-            .id = database.entity(self.source.objects[i]).id,
-            .pose_pos = S.toAbi3(.{ p[0], p[1], p[2] }),
-            .pose_quat = S.toAbi4(.{ q[1], q[2], q[3], q[0] }),
-            .com = S.toAbi3(.{ com[0], com[1], com[2] }),
-            .linear_vel = S.toAbi3(.{ velocity[3], velocity[4], velocity[5] }),
-            .angular_vel = S.toAbi3(.{ velocity[0], velocity[1], velocity[2] }),
+            .id = self.source.objects[i].body().id,
+            .pose_pos = sim.toAbi3(.{ p[0], p[1], p[2] }),
+            .pose_quat = sim.toAbi4(.{ q[1], q[2], q[3], q[0] }),
+            .com = sim.toAbi3(.{ com[0], com[1], com[2] }),
+            .linear_vel = sim.toAbi3(.{ velocity[3], velocity[4], velocity[5] }),
+            .angular_vel = sim.toAbi3(.{ velocity[0], velocity[1], velocity[2] }),
         };
     }
     for (0..@intCast(d.ncon)) |i| {
@@ -64,54 +65,55 @@ fn refresh(self: *MujocoBackend) !void {
         try self.contacts.append(self.allocator, .{
             .a = self.externalId(a),
             .b = self.externalId(b),
-            .position = S.toAbi3(.{ contact.pos[0], contact.pos[1], contact.pos[2] }),
-            .normal = S.toAbi3(.{ contact.frame[0], contact.frame[1], contact.frame[2] }),
+            .position = sim.toAbi3(.{ contact.pos[0], contact.pos[1], contact.pos[2] }),
+            .normal = sim.toAbi3(.{ contact.frame[0], contact.frame[1], contact.frame[2] }),
             .pad = 0,
             .normal_force = force[0],
         });
     }
 }
 
-pub fn reset(self: *MujocoBackend, input: ?[]const abi.BodyState) !void {
+pub fn reset(self: *MujocoBackend, input: ?[]const runtime.BodyState) !void {
     if (input) |states| if (states.len != self.source.objects.len) return error.InvalidReset;
     if (input) |states| for (states, self.source.objects, 0..) |*state, slot, i| {
         const initial = self.source.initialPose(i);
-        const e = database.entity(slot);
-        const motion = database.motionFrom(e.motion);
-        const pose = S.bodyPose(state.*);
-        if (state.id != e.id or !S.finite3(S.fromAbi3(state.linear_vel)) or !S.finite3(S.fromAbi3(state.angular_vel))) return error.InvalidReset;
-        try S.validPose(pose);
+        const e = slot.body();
+        const motion: runtime.Motion = @enumFromInt(@intFromEnum(e.motion));
+        const pose = sim.bodyPose(state.*);
+        if (state.id != e.id or !sim.finite3(sim.fromAbi3(state.linear_vel)) or !sim.finite3(sim.fromAbi3(state.angular_vel))) return error.InvalidReset;
+        try sim.validPose(pose);
         if (motion == .static) {
-            for (pose.pos, initial.pos) |a, z| if (a != z) return error.InvalidReset;
-            for (pose.quat, initial.quat) |a, z| if (a != z) return error.InvalidReset;
+            inline for (0..3) |axis| if (pose.pos[axis] != initial.pos[axis]) return error.InvalidReset;
+            inline for (0..4) |axis| if (pose.quat[axis] != initial.quat[axis]) return error.InvalidReset;
         }
     };
     const m = self.model.?;
     const d = self.data.?;
     mj.mj_resetData(m, d);
     for (self.source.objects, 0..) |slot, i| {
-        const e = database.entity(slot);
+        const e = slot.body();
         const initial = self.source.initialPose(i);
-        const state: abi.BodyState = if (input) |states| states[i] else .{
+        const state: runtime.BodyState = if (input) |states| states[i] else .{
             .id = e.id,
-            .pose_pos = S.toAbi3(initial.pos),
-            .pose_quat = S.toAbi4(initial.quat),
+            .pose_pos = sim.toAbi3(initial.pos),
+            .pose_quat = sim.toAbi4(initial.quat),
             .com = @splat(0),
             .linear_vel = e.initial_velocity,
             .angular_vel = e.initial_angular_velocity,
         };
-        const pose = S.bodyPose(state);
+        const pose = sim.bodyPose(state);
         const id: usize = @intCast(self.body_ids[i]);
-        const motion = database.motionFrom(e.motion);
+        const motion: runtime.Motion = @enumFromInt(@intFromEnum(e.motion));
         if (motion == .dynamic) {
             const joint: usize = @intCast(m.body_jntadr[id]);
             const qa: usize = @intCast(m.jnt_qposadr[joint]);
             const va: usize = @intCast(m.jnt_dofadr[joint]);
             transform(d.qpos + qa, d.qpos + qa + 3, pose);
-            const com = database.entityCenterOfMass(slot);
-            const offset = S.rotate(pose.quat, com.pos);
-            xyz(d.qvel + va, S.sub(S.fromAbi3(state.linear_vel), S.cross(S.fromAbi3(state.angular_vel), offset)));
-            xyz(d.qvel + va + 3, S.rotate(S.conjugate(pose.quat), S.fromAbi3(state.angular_vel)));
+            const com_row = slot.body();
+            const com: runtime.Pose = .{ .pos = sim.fromAbi3(com_row.com_pos), .quat = sim.fromAbi4(com_row.com_quat) };
+            const offset = math.quaternionRotate(pose.quat, com.pos);
+            xyz(d.qvel + va, sim.fromAbi3(state.linear_vel) - math.cross3f(sim.fromAbi3(state.angular_vel), offset));
+            xyz(d.qvel + va + 3, math.quaternionRotate(math.quaternionConjugate(pose.quat), sim.fromAbi3(state.angular_vel)));
         } else if (motion == .kinematic) {
             const k: usize = @intCast(m.body_mocapid[id]);
             transform(d.mocap_pos + 3 * k, d.mocap_quat + 4 * k, pose);
@@ -120,10 +122,10 @@ pub fn reset(self: *MujocoBackend, input: ?[]const abi.BodyState) !void {
     try self.refresh();
 }
 
-pub fn step(self: *MujocoBackend, input: []const abi.Wrench) !void {
+pub fn step(self: *MujocoBackend, input: []const runtime.Wrench) !void {
     for (input, self.source.objects) |wrench, slot| {
-        if (wrench.id != database.entity(slot).id or
-            !S.finite3(S.fromAbi3(wrench.force)) or !S.finite3(S.fromAbi3(wrench.torque)))
+        if (wrench.id != slot.body().id or
+            !sim.finite3(sim.fromAbi3(wrench.force)) or !sim.finite3(sim.fromAbi3(wrench.torque)))
             return error.InvalidWrench;
     }
     const m = self.model.?;
@@ -142,7 +144,7 @@ pub fn init(allocator: std.mem.Allocator, scene: *const Scene) !MujocoBackend {
     var self: MujocoBackend = .{ .source = scene, .allocator = allocator };
     errdefer self.deinit();
     self.body_ids = try allocator.alloc(c_int, scene.objects.len);
-    self.states = try allocator.alloc(abi.BodyState, scene.objects.len);
+    self.states = try allocator.alloc(runtime.BodyState, scene.objects.len);
     const spec = mj.mj_makeSpec();
     if (spec == null) return error.OutOfMemory;
     defer mj.mj_deleteSpec(spec);
@@ -155,36 +157,46 @@ pub fn init(allocator: std.mem.Allocator, scene: *const Scene) !MujocoBackend {
     if (root == null) return error.MuJoCoRootMissing;
     var name_buffer: [80]u8 = undefined;
     for (scene.objects, 0..) |slot, i| {
-        const e = database.entity(slot);
+        const e = slot.body();
         const initial = scene.initialPose(i);
         const body = mj.mjs_addBody(root, null);
         if (body == null) return error.OutOfMemory;
         _ = mj.mjs_setName(body.*.element, (try namePrint(&name_buffer, "b{d}", .{e.id})).ptr);
         transform(&body.*.pos, &body.*.quat, initial);
-        const motion = database.motionFrom(e.motion);
+        const motion: runtime.Motion = @enumFromInt(@intFromEnum(e.motion));
         body.*.mocap = if (@TypeOf(body.*.mocap) == bool) motion == .kinematic else @intFromBool(motion == .kinematic);
         if (motion == .dynamic) {
             if (mj.mjs_addFreeJoint(body) == null) return error.OutOfMemory;
             body.*.explicitinertial = if (@TypeOf(body.*.explicitinertial) == bool) true else 1;
-            const com = database.entityCenterOfMass(slot);
+            const com_row = slot.body();
+            const com: runtime.Pose = .{ .pos = sim.fromAbi3(com_row.com_pos), .quat = sim.fromAbi4(com_row.com_quat) };
             transform(&body.*.ipos, &body.*.iquat, com);
             body.*.mass = e.mass;
             const placeholder = @max(e.inertia[0], e.inertia[1], e.inertia[2]);
             xyz(&body.*.inertia, .{ placeholder, placeholder, placeholder });
         }
-        const collider_count = database.rna.owned(slot.colliders, slot.slot);
+        const collider_head = slot.body().collider_children;
+        const collider_count: usize = @intCast(collider_head.count);
         for (0..collider_count) |k| {
-            const c = database.rna.ownedAt(slot.colliders, slot.slot, k);
+            const c = compile.childAt(compile.Collider, slot.colliders, slot.link_head_references, collider_head, k);
             if (c.restitution != 0) return error.UnsupportedRestitution;
             const geom = mj.mjs_addGeom(body, null);
             if (geom == null) return error.OutOfMemory;
             _ = mj.mjs_setName(geom.*.element, (try namePrint(&name_buffer, "g{d}_{d}", .{ i, k })).ptr);
-            transform(&geom.*.pos, &geom.*.quat, database.poseOf(c.pos, c.quat));
+            transform(&geom.*.pos, &geom.*.quat, .{ .pos = sim.fromAbi3(c.pos), .quat = sim.fromAbi4(c.quat) });
             geom.*.density = 0;
             geom.*.contype = @intFromBool(c.collisions != 0);
             geom.*.conaffinity = @intFromBool(c.collisions != 0);
             xyz(&geom.*.friction, .{ c.friction, 0, 0 });
-            const shape = database.shapeFrom(slot, c);
+            const shape: runtime.Shape = switch (c.shape) {
+                .box => .box,
+                .sphere => .sphere,
+                .cylinder => .cylinder,
+                .mesh => .{ .mesh = .{
+                    .positions = compile.rna.vec3s(slot.positions, c.vertex_start, c.vertex_count),
+                    .triangles = compile.rna.triangles(slot.triangle_indices, c.triangle_start, c.triangle_count),
+                } },
+            };
             if (shape == .mesh) {
                 const mesh = mj.mjs_addMesh(spec, null);
                 if (mesh == null) return error.OutOfMemory;
@@ -204,6 +216,8 @@ pub fn init(allocator: std.mem.Allocator, scene: *const Scene) !MujocoBackend {
                 }
                 mj.mjs_setFloat(mesh.*.uservert, positions.ptr, @intCast(positions.len));
                 mj.mjs_setInt(mesh.*.userface, triangles.ptr, @intCast(triangles.len));
+                // Flat scene meshes (markers, signs) have no volume; MuJoCo rejects them otherwise.
+                if (e.motion != .dynamic) mesh.*.inertia = mj.mjMESH_INERTIA_SHELL;
                 geom.*.type = mj.mjGEOM_MESH;
             } else {
                 geom.*.type = if (shape == .box) mj.mjGEOM_BOX else if (shape == .sphere) mj.mjGEOM_SPHERE else mj.mjGEOM_CYLINDER;
@@ -218,12 +232,13 @@ pub fn init(allocator: std.mem.Allocator, scene: *const Scene) !MujocoBackend {
     }
     const m = self.model.?;
     for (scene.objects, 0..) |slot, i| {
-        const e = database.entity(slot);
+        const e = slot.body();
         const id = mj.mj_name2id(m, mj.mjOBJ_BODY, (try namePrint(&name_buffer, "b{d}", .{e.id})).ptr);
         if (id < 0) return error.MuJoCoBodyMissing;
         self.body_ids[i] = id;
-        if (database.motionFrom(e.motion) == .dynamic) xyz(m.body_inertia + 3 * @as(usize, @intCast(id)), S.fromAbi3(e.inertia));
-        const collider_count = database.rna.owned(slot.colliders, slot.slot);
+        if (e.motion == .dynamic) xyz(m.body_inertia + 3 * @as(usize, @intCast(id)), sim.fromAbi3(e.inertia));
+        const collider_head = slot.body().collider_children;
+        const collider_count: usize = @intCast(collider_head.count);
         for (0..collider_count) |k| {
             const geom_id = mj.mj_name2id(m, mj.mjOBJ_GEOM, (try namePrint(&name_buffer, "g{d}_{d}", .{ i, k })).ptr);
             if (geom_id < 0) return error.MuJoCoGeomMissing;
@@ -248,13 +263,13 @@ pub fn init(allocator: std.mem.Allocator, scene: *const Scene) !MujocoBackend {
 fn namePrint(buffer: []u8, comptime format: []const u8, args: anytype) ![:0]u8 {
     return std.mem.printSentinel(buffer, format, args, 0);
 }
-fn xyz(out: [*c]f64, vector: types.Vec3) void {
-    for (0..3) |i| out[i] = vector[i];
+fn xyz(out: [*c]f64, vector: runtime.Vec3) void {
+    inline for (0..3) |i| out[i] = vector[i];
 }
-fn xyzAbi(out: [*c]f64, vector: abi.Vec3) void {
+fn xyzAbi(out: [*c]f64, vector: compile.Vec3f) void {
     for (0..3) |i| out[i] = @floatCast(vector[i]);
 }
-fn transform(pos: [*c]f64, quat: [*c]f64, pose: types.Pose) void {
+fn transform(pos: [*c]f64, quat: [*c]f64, pose: runtime.Pose) void {
     xyz(pos, pose.pos);
     quat[0] = pose.quat[3];
     quat[1] = pose.quat[0];

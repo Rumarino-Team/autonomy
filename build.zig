@@ -4,35 +4,13 @@ pub fn build(b: *std.Build) !void {
     const target = b.standardTargetOptions(.{});
 
     const optimize = b.standardOptimizeOption(.{});
-    const sim_types = b.createModule(.{
-        .root_source_file = b.path("src/simulator/types.zig"),
-        .target = b.graph.host,
+
+    const raylib_dep = b.dependency("raylib_zig", .{
+        .target = target,
+        .optimize = optimize,
     });
-    const blend_file = b.createModule(.{
-        .root_source_file = b.path("src/simulator/BlendFile.zig"),
-        .target = b.graph.host,
-        .imports = &.{.{ .name = "types", .module = sim_types }},
-    });
-    const mesh_export_codec = b.createModule(.{
-        .root_source_file = b.path("src/simulator/MeshExportCodec.zig"),
-        .target = b.graph.host,
-        .imports = &.{.{ .name = "types", .module = sim_types }},
-    });
-    const export_mesh = b.addExecutable(.{
-        .name = "export_mesh",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("tools/export_mesh/main.zig"),
-            .target = b.graph.host,
-            .optimize = .ReleaseSafe,
-            .imports = &.{
-                .{ .name = "blend_file", .module = blend_file },
-                .{ .name = "mesh_export_codec", .module = mesh_export_codec },
-            },
-        }),
-    });
-    const install_export_mesh = b.addInstallArtifact(export_mesh, .{});
-    const export_mesh_step = b.step("export-mesh", "Export one Blender object mesh to a .meshbin file");
-    export_mesh_step.dependOn(&install_export_mesh.step);
+    const raylib = raylib_dep.module("raylib");
+    const raylib_artifact = raylib_dep.artifact("raylib");
 
     const cxx = b.option([]const u8, "cxx", "System C++ compiler") orelse "g++";
     const zed_prefix = b.option([]const u8, "zed-prefix", "ZED SDK install prefix") orelse "/usr/local/zed";
@@ -119,12 +97,10 @@ pub fn build(b: *std.Build) !void {
     exe.root_module.link_libc = true;
     exe.root_module.addIncludePath(b.path("include"));
     b.installArtifact(exe);
-    const raylib_dep = b.dependency("raylib_zig", .{
-        .target = target,
-        .optimize = optimize,
-    });
-    const raylib = raylib_dep.module("raylib");
-    if (simulator) exe.root_module.addImport("raylib", raylib);
+    if (simulator) {
+        exe.root_module.addImport("raylib", raylib);
+        exe.root_module.linkLibrary(raylib_artifact);
+    }
     const visualizer = b.createModule(.{
         .root_source_file = b.path("src/Visualizer.zig"),
         .target = target,
@@ -132,7 +108,9 @@ pub fn build(b: *std.Build) !void {
         .link_libc = true,
         .imports = &.{.{ .name = "raylib", .module = raylib }},
     });
+    visualizer.addOptions("build_options", build_options);
     visualizer.addIncludePath(b.path("include"));
+    visualizer.linkLibrary(raylib_artifact);
     const viewer_mod = b.createModule(.{
         .root_source_file = b.path("tools/viewer/main.zig"),
         .target = target,
@@ -147,6 +125,7 @@ pub fn build(b: *std.Build) !void {
         .name = "viewer",
         .root_module = viewer_mod,
     });
+    viewer.root_module.linkLibrary(raylib_artifact);
 
     const viewer_zed = b.option(bool, "viewer-zed", "Enable ZED stream/SVO video in the Zig viewer") orelse false;
     const viewer_gstreamer = b.option(bool, "viewer-gstreamer", "Enable standard RTP video in the viewer using GStreamer") orelse false;

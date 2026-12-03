@@ -45,6 +45,7 @@
         "tools",
         "include",
         "auvs",
+        "vendor",
         // For example...
         //"LICENSE",
         //"README.md",

@@ -4,8 +4,6 @@ const Io = std.Io;
 const math = @import("math.zig");
 const Auv = @import("Auv.zig");
 const MissionConfig = @import("MissionConfig.zig");
-const reflection = @import("simulator/ReflectionWriter.zig");
-
 /// The compiled profile definitions shared by the runtime and viewer.
 pub const CompiledConfig = MissionConfig;
 pub const Math = math;
@@ -634,8 +632,23 @@ comptime {
         @compileError("telemetry diagnostics ABI drift");
 }
 
+fn hashLayout(hasher: *std.hash.Wyhash, comptime T: type) void {
+    switch (@typeInfo(T)) {
+        .@"struct" => |info| inline for (info.field_names, info.field_types) |name, FieldType| {
+            hasher.update(name);
+            hashLayout(hasher, FieldType);
+        },
+        else => hasher.update(@typeName(T)),
+    }
+}
+
 /// Fingerprint of `TelemetryFrame`. A datagram is this hash plus the raw `extern` image.
-pub const telemetry_schema_hash: u64 = reflection.schemaHash(TelemetryFrame);
+pub const telemetry_schema_hash: u64 = blk: {
+    @setEvalBranchQuota(1_000_000);
+    var hasher = std.hash.Wyhash.init(0);
+    hashLayout(&hasher, TelemetryFrame);
+    break :blk hasher.final();
+};
 
 const outbound_buf_len = 64 * 1024;
 
