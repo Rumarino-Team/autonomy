@@ -5,6 +5,16 @@ pub fn build(b: *std.Build) !void {
 
     const optimize = b.standardOptimizeOption(.{});
 
+    const raylib_c = b.dependency("raylib", .{ .raygui = false });
+    const raylib_artifact = raylib_c.artifact("raylib");
+    const raylib = b.createModule(.{
+        .root_source_file = b.path("vendor/raylib-zig/raylib.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    raylib.linkLibrary(raylib_artifact);
+
     const cxx = b.option([]const u8, "cxx", "System C++ compiler") orelse "g++";
     const zed_prefix = b.option([]const u8, "zed-prefix", "ZED SDK install prefix") orelse "/usr/local/zed";
     const cuda_prefix = b.option([]const u8, "cuda-prefix", "CUDA install prefix") orelse "/usr/local/cuda";
@@ -90,12 +100,10 @@ pub fn build(b: *std.Build) !void {
     exe.root_module.link_libc = true;
     exe.root_module.addIncludePath(b.path("include"));
     b.installArtifact(exe);
-    const raylib_dep = b.dependency("raylib_zig", .{
-        .target = target,
-        .optimize = optimize,
-    });
-    const raylib = raylib_dep.module("raylib");
-    if (simulator) exe.root_module.addImport("raylib", raylib);
+    if (simulator) {
+        exe.root_module.addImport("raylib", raylib);
+        exe.root_module.linkLibrary(raylib_artifact);
+    }
     const visualizer = b.createModule(.{
         .root_source_file = b.path("src/Visualizer.zig"),
         .target = target,
@@ -104,6 +112,7 @@ pub fn build(b: *std.Build) !void {
         .imports = &.{.{ .name = "raylib", .module = raylib }},
     });
     visualizer.addIncludePath(b.path("include"));
+    visualizer.linkLibrary(raylib_artifact);
     const viewer_mod = b.createModule(.{
         .root_source_file = b.path("tools/viewer/main.zig"),
         .target = target,
@@ -118,6 +127,7 @@ pub fn build(b: *std.Build) !void {
         .name = "viewer",
         .root_module = viewer_mod,
     });
+    viewer.root_module.linkLibrary(raylib_artifact);
 
     const viewer_zed = b.option(bool, "viewer-zed", "Enable ZED stream/SVO video in the Zig viewer") orelse false;
     const viewer_gstreamer = b.option(bool, "viewer-gstreamer", "Enable standard RTP video in the viewer using GStreamer") orelse false;

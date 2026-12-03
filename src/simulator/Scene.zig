@@ -54,10 +54,20 @@ pub fn init(
         const entity_len = if (body.robot_entities) |rows| rows.len else body.scene_entities.?.len;
         if (body.slot >= entity_len) return error.InvalidSlot;
         for (objects[i + 1 ..]) |other| {
-            const same_table = if (body.robot_entities != null)
-                body.robot_entities.?.ptr == other.robot_entities.?.ptr
-            else
-                body.scene_entities.?.ptr == other.scene_entities.?.ptr;
+            const same_table: bool = blk: {
+                if (body.robot_entities) |body_rows| {
+                    if (other.robot_entities) |other_rows| {
+                        break :blk body_rows.ptr == other_rows.ptr;
+                    }
+                    break :blk false;
+                }
+                if (body.scene_entities) |body_rows| {
+                    if (other.scene_entities) |other_rows| {
+                        break :blk body_rows.ptr == other_rows.ptr;
+                    }
+                }
+                break :blk false;
+            };
             if (same_table and body.slot == other.slot) return error.InvalidSlot;
         }
     }

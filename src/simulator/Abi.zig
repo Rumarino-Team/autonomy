@@ -1,4 +1,4 @@
-//! Simulator ABI: `compile` = on-disk catalog columns; `runtime` = session snapshots and physics types.
+//! Simulator ABI: `compile` = on-disk catalog columns; `runtime` = in-session physics and sensor types.
 const std = @import("std");
 const runtime_math = @import("../math.zig");
 
@@ -270,10 +270,9 @@ pub const compile = struct {
     }
 };
 
-/// Runtime simulator value types and session snapshots.
+/// Runtime simulator value types used by the session and physics backend.
 pub const runtime = struct {
-    pub const thruster_slots: usize = 8;
-    pub const max_snapshot_contacts: usize = 1024;
+    const default_pose = Pose{ .pos = @splat(0), .quat = .{ 0, 0, 0, 1 } };
 
     pub const BodyState = extern struct {
         id: u32,
@@ -306,30 +305,6 @@ pub const runtime = struct {
         normal_force: f64,
     };
 
-    pub const SessionMeta = extern struct {
-        tick: u64,
-        thruster_len: u8,
-        robot_name_len: u8,
-        scene_name_len: u8,
-        pad0: [5]u8,
-        commands: [thruster_slots]f64,
-    };
-
-    pub const SessionSnapshot = struct {
-        backing: []const u8 = &.{},
-        strings: []const u8 = &.{},
-        meta: []const SessionMeta = &.{},
-        robot_catalog: []const u8 = &.{},
-        scene_catalog: []const u8 = &.{},
-        body_states: []const BodyState = &.{},
-        wrenches: []const Wrench = &.{},
-        fluid: []const Wrench = &.{},
-        previous_linear: []const compile.Vec3f = &.{},
-        previous_angular: []const compile.Vec3f = &.{},
-        rotors: []const RotorState = &.{},
-        contacts: []const Contact = &.{},
-    };
-
     pub const Vec3 = runtime_math.Vector3f;
     pub const Quat = runtime_math.Quaternionf;
     pub const Pose = runtime_math.Pose;
@@ -350,7 +325,7 @@ pub const runtime = struct {
     pub const ColliderInput = struct {
         shape: Shape = .box,
         collisions: bool = true,
-        pose: Pose = .{},
+        pose: Pose = default_pose,
         size: Vec3 = @splat(1),
         drag: Vec3 = @splat(0),
         skin: Vec3 = @splat(0),
@@ -428,12 +403,12 @@ pub const runtime = struct {
     };
 
     pub const Observation = struct {
-        body: Pose = .{},
+        body: Pose = default_pose,
         position_axes: AxisMask = 0,
         attitude_axes: AxisMask = 0,
         image_width: u32 = 0,
         image_height: u32 = 0,
-        camera: Pose = .{},
+        camera: Pose = default_pose,
         imu: Quat = .{ 0, 0, 0, 1 },
         gyro: Vec3 = @splat(0),
         accel: Vec3 = @splat(0),
