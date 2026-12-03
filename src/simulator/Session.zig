@@ -3,7 +3,6 @@ const std = @import("std");
 const Auv = @import("../Auv.zig");
 const math = @import("../math.zig");
 const Scene = @import("Scene.zig");
-const migrator = @import("BinaryMigrator.zig");
 const sim = @import("support.zig");
 const MissionConfig = @import("../MissionConfig.zig");
 const MujocoBackend = @import("mujoco.zig").MujocoBackend;
@@ -12,13 +11,59 @@ const Sensors = @import("sensors.zig");
 const abi = @import("Abi.zig");
 const runtime = abi.runtime;
 const compile = abi.compile;
+const Io = std.Io;
 
-comptime {
-    const file = @embedFile("schema_history.bin");
-    var aligned: [file.len]u8 align(@alignOf(u64)) = undefined;
-    @memcpy(aligned[0..], file);
-    migrator.assertHistoryMatches(compile.RobotCatalog, &aligned);
-    migrator.assertHistoryMatches(compile.SceneCatalog, &aligned);
+const catalog_version: u8 = 1;
+const CatalogReadError = Io.Reader.Error || error{UnsupportedVersion};
+
+/// `@embedFile` is byte-aligned. Catalog blobs are kept in an aligned image for row access.
+fn alignedEmbed(comptime file: anytype) []const u8 {
+    const Storage = struct {
+        var ready = false;
+        var bytes: [file.len]u8 align(@alignOf(u64)) = undefined;
+    };
+    if (!Storage.ready) {
+        @memcpy(Storage.bytes[0..], file);
+        Storage.ready = true;
+    }
+    return &Storage.bytes;
+}
+
+fn catalogColumnElement(comptime FieldType: type) type {
+    return switch (@typeInfo(FieldType)) {
+        .pointer => |p| switch (p.size) {
+            .slice => p.child,
+            else => FieldType,
+        },
+        else => FieldType,
+    };
+}
+
+fn isCatalogBacking(comptime name: []const u8) bool {
+    return std.mem.eql(u8, name, "backing");
+}
+
+/// Columnar catalog on `backing`. Version byte plus type-hash u32, then each column: count, align, bytes.
+fn readCatalog(r: *Io.Reader, comptime Table: type, out: anytype) CatalogReadError!void {
+    const found = try r.takeByte();
+    if (found != catalog_version) return error.UnsupportedVersion;
+    _ = try r.takeInt(u32, .little);
+
+    inline for (@typeInfo(Table).@"struct".field_names) |name| {
+        if (comptime !isCatalogBacking(name)) {
+            const T = catalogColumnElement(@FieldType(Table, name));
+            const count = try r.takeInt(u32, .little);
+            if (count == 0) {
+                @field(out, name) = &.{};
+            } else {
+                const alignment = @alignOf(T);
+                const mis = r.seek % alignment;
+                if (mis != 0) _ = try r.take(alignment - mis);
+                const raw = try r.take(@as(usize, count) * @sizeOf(T));
+                @field(out, name) = @alignCast(std.mem.bytesAsSlice(T, raw));
+            }
+        }
+    }
 }
 
 pub const Session = @This();
@@ -69,14 +114,26 @@ pub fn init(self: *Session, allocator: std.mem.Allocator, io: std.Io, config: *c
         .tam_len = tam_len,
         .started = undefined,
     };
-    self.robot_catalog = try migrator.readCatalog(compile.RobotCatalog, migrator.alignedEmbed(@embedFile("robots.bin")));
+    const robot_bytes = alignedEmbed(@embedFile("robots.bin"));
+    var robot_reader = Io.Reader.fixed(robot_bytes);
+    self.robot_catalog = .{ .backing = robot_bytes };
+    try readCatalog(&robot_reader, compile.RobotCatalog, &self.robot_catalog);
     self.scene_catalog = switch (config.sim_scene_catalog) {
-        .embedded_bin => try migrator.readCatalog(compile.SceneCatalog, migrator.alignedEmbed(@embedFile("scenes.bin"))),
+        .embedded_bin => blk: {
+            const bytes = alignedEmbed(@embedFile("scenes.bin"));
+            var reader = Io.Reader.fixed(bytes);
+            var catalog: compile.SceneCatalog = .{ .backing = bytes };
+            try readCatalog(&reader, compile.SceneCatalog, &catalog);
+            break :blk catalog;
+        },
         .file => blk: {
             const path = config.sim_scene_catalog_path.slice() catch return error.InvalidPath;
             if (path.len == 0) return error.MissingSceneCatalogPath;
             const bytes = try std.Io.Dir.cwd().readFileAllocOptions(io, path, allocator, .limited(std.math.maxInt(usize)), .of(u64), null);
-            break :blk try migrator.readCatalog(compile.SceneCatalog, bytes);
+            var reader = Io.Reader.fixed(bytes);
+            var catalog: compile.SceneCatalog = .{ .backing = bytes };
+            try readCatalog(&reader, compile.SceneCatalog, &catalog);
+            break :blk catalog;
         },
     };
 
@@ -277,69 +334,4 @@ pub fn nextFrame(self: *Session, out: *Auv.Frame) !void {
         out.objects_len += 1;
         out.objects2d_len += 1;
     }
-}
-
-pub fn snapshot(self: *const Session, allocator: std.mem.Allocator) ![]align(@alignOf(u64)) u8 {
-    if (self.backend.contacts.items.len > runtime.max_snapshot_contacts) return error.TooManyContacts;
-    if (self.preset_robot.len > std.math.maxInt(u8) or self.preset_scene.len > std.math.maxInt(u8)) return error.NameTooLong;
-
-    const strings_buf = try allocator.alloc(u8, self.preset_robot.len + self.preset_scene.len);
-    defer allocator.free(strings_buf);
-    @memcpy(strings_buf[0..self.preset_robot.len], self.preset_robot);
-    @memcpy(strings_buf[self.preset_robot.len..], self.preset_scene);
-
-    const meta = runtime.SessionMeta{
-        .tick = self.tick,
-        .thruster_len = self.thruster_len,
-        .robot_name_len = @intCast(self.preset_robot.len),
-        .scene_name_len = @intCast(self.preset_scene.len),
-        .pad0 = .{ 0, 0, 0, 0, 0 },
-        .commands = self.commands,
-    };
-    return migrator.writeAlloc(allocator, runtime.SessionSnapshot, .{
-        .strings = strings_buf,
-        .meta = @as([]const runtime.SessionMeta, &.{meta}),
-        .robot_catalog = self.robot_catalog.backing,
-        .scene_catalog = self.scene_catalog.backing,
-        .body_states = self.backend.states,
-        .wrenches = self.wrenches,
-        .fluid = self.fluid,
-        .previous_linear = self.previous_linear,
-        .previous_angular = self.previous_angular,
-        .rotors = self.rotors[0..],
-        .contacts = self.backend.contacts.items,
-    });
-}
-
-pub fn restoreSnapshot(self: *Session, bytes: []const u8) !void {
-    var reader = std.Io.Reader.fixed(bytes);
-    var snap: runtime.SessionSnapshot = .{ .backing = bytes };
-    try migrator.readTables(&reader, runtime.SessionSnapshot, &snap);
-    if (snap.meta.len != 1) return error.InvalidSession;
-    const meta = snap.meta[0];
-    if (snap.strings.len != meta.robot_name_len + meta.scene_name_len) return error.InvalidSession;
-    if (!std.mem.eql(u8, snap.strings[0..meta.robot_name_len], self.preset_robot) or
-        !std.mem.eql(u8, snap.strings[meta.robot_name_len..][0..meta.scene_name_len], self.preset_scene))
-        return error.SnapshotMismatch;
-
-    if (snap.body_states.len != self.backend.states.len or
-        snap.wrenches.len != self.wrenches.len or
-        snap.fluid.len != self.fluid.len or
-        snap.previous_linear.len != self.previous_linear.len or
-        snap.previous_angular.len != self.previous_angular.len)
-        return error.SnapshotMismatch;
-
-    try self.backend.reset(snap.body_states);
-    @memcpy(self.wrenches, snap.wrenches);
-    @memcpy(self.fluid, snap.fluid);
-    @memcpy(self.previous_linear, snap.previous_linear);
-    @memcpy(self.previous_angular, snap.previous_angular);
-    const rotor_count = @min(snap.rotors.len, self.rotors.len);
-    @memcpy(self.rotors[0..rotor_count], snap.rotors[0..rotor_count]);
-    self.tick = meta.tick;
-    self.commands = meta.commands;
-    self.thruster_len = meta.thruster_len;
-    self.backend.contacts.clearRetainingCapacity();
-    try self.backend.contacts.appendSlice(self.scene.allocator, snap.contacts);
-    self.refreshSensors();
 }
