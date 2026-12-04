@@ -68,7 +68,7 @@ const DOF6 = 6;
 const DOF3  = 3;
 const ControlContext = struct{
     target_position: Vector3,
-    target_orientation: Vector3,
+    target_orientation: Vector4,
     translation : ?Vector3,
 
     targer_velocity: Vector3,
@@ -134,95 +134,124 @@ const MissionContext = struct {
 };
 
 
-fn controlUpdate(ctx: *MissionContext, control_ctx: * ControlContext, sensor_ctx: *Auv.Frame) void{
-//Stage 1: Calculate the Error based on Sensors Data
-    
-    // Stage 1.1: Calculate the Visual Error 
-    
-    const visual_error  = blk: {
-        const image_metrics = math.boxMetrics(
-        sensor_ctx.image_width,
-        sensor_ctx.image_height,
-        .{sensor_ctx.objects2d[0].top_left.x, sensor_ctx.objects2d[0].top_left.y},
-        .{sensor_ctx.objects2d[0].bottom_right.x, sensor_ctx.objects2d[0].bottom_right.y}
-        );
-       const image_error = [3]Scalar{
-        math.withinDeadband(control_ctx.desired_2d_position[0], image_metrics.cx),
-        math.withinDeadband(control_ctx.desired_2d_position[1], image_metrics.cy),
-        (control_ctx.desired_2d_object_height  - image_metrics.height)
-       };
-       const  mapped = math.mapInteraction(control_ctx.ibvs_interaction, image_error) catch{
-        return null;
-       };
-        const current_quaternions = bc.normializedQuat(sensor_ctx.camera_pose.quat) catch return null;
-        const current_yaw = math.quaternionToEuler(current)[2] + mapped[5];
-        
-        // Calculate the new Quaternions based on the target , the limit angles and the direction of the camera
-        // and the current forward direction
-        const order : [3]usize  =. {2,0,1};
-        const axes: [3]Vector3 ={.{1,0,0}, .{0,1,0}, .{0,0,1}};
-        var new_quaternion : Vector4 = .{0,0,0,1} // Start with the identity quaternion trasnformation 
-        for(order)|i|{
-            if(control_ctx.rotation_limit[i] == 0) continue;
-            const angle = bc.axisAimAngle(axes[i], control_ctx.camera_forward,current_yaw) catch |err|switch (err) {
-                error.InvalidVector => continue,
-                else => |e| return e,
-            } orelse continue;
-        const clamped_forward  = try bc.forwardRotation(axes[i], std.math.clamp(angle,-control_ctx.rotation_limit[i], control_ctx.rotation_limit[i] ))
-        new_quaternion = try bc.normalizedQuat(math.quaternionMul(q,clamped_forward ));
-        }
-        var angular = bc.attitudeError(current_quaternions, new_quaternion);
-        angular[0] += mapped[3];
-        angular[1] += mapped[4];
-        
-        return .{mapped[0], mapped[1], mapped[2], angular[0], angular[1], angular[2]};
-    };  
+/// Body-frame translation toward a target, plus the orientation to hold.
+const BodyCommand = struct {
+    translation: Vector3,
+    orientation: Vector4,
+};
 
-    // Stage 1.2: Calcualte the  poseError
-    
-    var position_error = blk: {
-        const world_position_error = sensor_ctx.camera_pose.pos - control_ctx.target_position;
-        //TODO do the corresponding masking for the ok_axis_positions
-        const body_q = bc.normalizedQuat(sensor_ctx.camera_pose.quat) catch return .{0,0,0};
-        const body_translation_error = math.quaternionRotate((math.quaternionConjugate(body_q)),world_position_error );
-        const angular = attitudeForward //TODO continue and finish
-        return .{body_translation_error[0], body_translation_error[1], body_translation_error[2], angular[0], angular[1], angular[2]};
-        };// TODO
-
-
-    //Stage 1.3 Calculate the Greedy Combination of Visual Data And Positional Data
-    // Positional > VisualData > Default Zero value
-    
-    var final_body_error: Vector6 = undefined;
-    inline for (0..DOF3) |i| {
-        if (control_ctx.available_pose_axes[i]) {
-            final_body_error[i] = position[i];
-        } else if (visual) |vis| {
-            final_body_error[i] = vis[i];
-        } else {
-            final_body_error[i] = 0;
-        }
-    }
-
-
-
-
-// Stage 2: Calculate the directions  we can move based on the Thruster Allocation Matrix
-//          and calculate the Tilt Angles if we are underactuated for linear direction forces
-
-    const moments = bc.ThrusterDirections.FromTalMoments(taw_rows)
-   //TODO: Calculate the other stufff related to tilting and force Converage
-
-
-
-
-
-
-// Stage 3: Convert the Force Vectors to a mapped Thruster Force
-        //TODO : Make the TAM multiplication
-
+/// World direction of body +Y at a level heading. Yaw 0 looks along +Y.
+fn lookAtHeading(heading: f64) Vector3 {
+    return .{ -@sin(heading), @cos(heading), 0 };
 }
 
+fn quaternionFromRotationVector(rot: Vector3) Vector4 {
+    const angle = math.length3f(rot);
+    if (angle <= 1e-6) return bc.identity;
+    return bc.forwardRotation(rot, angle) catch bc.identity;
+}
+
+/// Visual translation and the look quaternion. Image roll and pitch are applied once, in the tangent space.
+/// Null when the frame has no box or the interaction matrix does not match the image error.
+fn visualCommand(control_ctx: *const ControlContext, sensor_ctx: *const Auv.Frame, current: Vector4) ?BodyCommand {
+    if (sensor_ctx.objects2d_len == 0) return null;
+    const object = sensor_ctx.objects2d[0];
+    const image_metrics = math.boxMetrics(
+        sensor_ctx.image_width,
+        sensor_ctx.image_height,
+        .{ object.top_left.x, object.top_left.y },
+        .{ object.bottom_right.x, object.bottom_right.y },
+    );
+    const image_error = [3]f64{
+        math.withinDeadband(control_ctx.desired_2d_position[0] - image_metrics.cx, control_ctx.ibvs_center_deadband),
+        math.withinDeadband(control_ctx.desired_2d_position[1] - image_metrics.cy, control_ctx.ibvs_center_deadband),
+        control_ctx.desired_2d_object_height - image_metrics.height,
+    };
+    var interaction_rows: [DOF6][]const f64 = undefined;
+    const cols: usize = @min(control_ctx.ibvs_interaction_cols, DOF3);
+    for (&interaction_rows, &control_ctx.ibvs_interaction) |*row, interaction_row| {
+        row.* = interaction_row[0..cols];
+    }
+    const mapped = math.mapInteraction(interaction_rows[0..], &image_error) catch return null;
+    const yaw = math.quaternionToEuler(current)[2] + mapped[5];
+    const look_q = bc.lookWithinLimits(
+        control_ctx.camera_forward,
+        lookAtHeading(yaw),
+        bc.identity,
+        control_ctx.rotation_limit,
+    ) catch return null;
+    var rot = bc.attitudeError(current, look_q) catch return null;
+    rot[0] += mapped[3];
+    rot[1] += mapped[4];
+    const orientation = bc.normalizedQuat(math.quaternionMul(current, quaternionFromRotationVector(rot))) catch current;
+    return .{
+        .translation = .{ mapped[0], mapped[1], mapped[2] },
+        .orientation = orientation,
+    };
+}
+
+/// Masked body translation toward `target_position`, and the stored target quaternion.
+fn poseCommand(control_ctx: *const ControlContext, sensor_ctx: *const Auv.Frame, current: Vector4) BodyCommand {
+    var world = bc.positionError(sensor_ctx.camera_pose.pos, control_ctx.target_position) catch Vector3{ 0, 0, 0 };
+    inline for (0..DOF3) |i| {
+        if (!control_ctx.available_pose_axes[i]) world[i] = 0;
+    }
+    return .{
+        .translation = math.quaternionRotate(math.quaternionConjugate(current), world),
+        .orientation = control_ctx.target_orientation,
+    };
+}
+
+const ControlUpdate = struct {
+    translation: Vector3,
+    attitude_error: Vector3,
+};
+
+fn controlUpdate(ctx: *MissionContext, control_ctx: *ControlContext, sensor_ctx: *Auv.Frame) ControlUpdate {
+    _ = ctx;
+    // Stage 1: translation error and one target quaternion.
+    const current = bc.normalizedQuat(sensor_ctx.camera_pose.quat) catch bc.identity;
+    const visual = visualCommand(control_ctx, sensor_ctx, current);
+    const pose = poseCommand(control_ctx, sensor_ctx, current);
+
+    // Pose translation wins per axis. Orientation is one quaternion: pose, else visual, else the current attitude.
+    var translation: Vector3 = .{ 0, 0, 0 };
+    inline for (0..DOF3) |i| {
+        if (control_ctx.available_pose_axes[i]) {
+            translation[i] = pose.translation[i];
+        } else if (visual) |command| {
+            translation[i] = command.translation[i];
+        }
+    }
+    const pose_attitude = control_ctx.available_pose_axes[3] or control_ctx.available_pose_axes[4] or control_ctx.available_pose_axes[5];
+    const orientation = if (pose_attitude)
+        pose.orientation
+    else if (visual) |command|
+        command.orientation
+    else
+        current;
+
+    // Stage 2: tilt that quaternion, then take the attitude error once.
+    var target_q = bc.normalizedQuat(orientation) catch current;
+    const tilt_len = math.length3f(control_ctx.tilt_correction);
+    if (tilt_len > 1e-4) {
+        const tilt_q = bc.forwardRotation(control_ctx.tilt_correction, tilt_len) catch bc.identity;
+        target_q = bc.normalizedQuat(math.quaternionMul(target_q, tilt_q)) catch target_q;
+    }
+    var attitude_error = bc.attitudeError(current, target_q) catch Vector3{ 0, 0, 0 };
+    const attitude_axis = [3]bool{
+        sensor_ctx.attitude_ok.x,
+        sensor_ctx.attitude_ok.y,
+        sensor_ctx.attitude_ok.z,
+    };
+    inline for (0..DOF3) |i| {
+        if (!attitude_axis[i]) attitude_error[i] = 0;
+    }
+
+    // Stage 3: TAM maps `translation` and `attitude_error` to thrusters.
+    // TODO: thrust coverage updates tilt_correction before the multiply above.
+    return .{ .translation = translation, .attitude_error = attitude_error };
+}
 
 fn perceptionProcessing()void {
 
