@@ -325,5 +325,5 @@ pub fn clampRotationQuaternion(
     forward_body: Vec3,
     look_world: Vec3,
     references_q : Quaternionf,
-    max_rotatons
+    max_rotation
     )

@@ -2,7 +2,7 @@
 const Auv = @import("Auv.zig");
 const math = @import("math.zig");
 const std = @import("std");
-
+const bc = @import("BodyControl.zig");
 const Scalar = @import("build_options").Scalar;
 
 pub const Access = enum {
@@ -17,9 +17,45 @@ pub const FieldMetadata = struct {
     publish: bool = true,
 };
 
-pub const Vector3 = @Vector(3,Scalar);
-pub const Vector2 = @Vector(2, Scalar);
-pub const Vector6 = @Vector(6, Scalar);
+pub const Vector3 = @Vector(3,Scalar); // Position and Rotation
+pub const Vector2 = @Vector(2, Scalar);// 2d Image Points
+pub const Vector4 = @Vector(4, Scalar);// Quaternions
+pub const Vector6 = @Vector(6, Scalar);// Odometry Pose
+
+
+
+
+
+
+
+pub const Point2u = extern struct {
+    x: u32,
+    y: u32,
+};
+
+
+const Object2d = struct{
+    top_left: Point2u,
+    bottom_right : Point2u,
+    id: u32,
+    cls: u8
+};
+
+const IMUFrame = struct{
+    accel: Vector3,
+    gyro: Vector3,
+    imu_quat: Vector4,
+};
+
+
+
+
+const PerceptionContext: struct {
+    persistent_objects_array: [Auv.Frame.max_objects]Auv.Object,  
+    seen_objects_len: u8, // TODO: Can we replace this with a slice?
+    persistent_2d_objects_array:[Auv.Frame.max_objects]Auv.Object2d,
+    seen_objects2d_len: u8,
+};
 
 pub const OdometryPid = struct {
     rotation_gate: f64,
@@ -31,8 +67,6 @@ pub const OdometryPid = struct {
 const DOF6 = 6;
 const DOF3  = 3;
 const ControlContext = struct{
-    seen_objects:[Auv.Frame.max_objects]Auv.Object,
-    seen_objects_len: u8,
     target_position: Vector3,
     target_orientation: Vector3,
     translation : ?Vector3,
@@ -101,11 +135,10 @@ const MissionContext = struct {
 
 
 fn controlUpdate(ctx: *MissionContext, control_ctx: * ControlContext, sensor_ctx: *Auv.Frame) void{
-    const body_error = ctx.bodyError();
-
-
 //Stage 1: Calculate the Error based on Sensors Data
+    
     // Stage 1.1: Calculate the Visual Error 
+    
     const visual_error  = blk: {
         const image_metrics = math.boxMetrics(
         sensor_ctx.image_width,
@@ -123,167 +156,107 @@ fn controlUpdate(ctx: *MissionContext, control_ctx: * ControlContext, sensor_ctx
        };
         const current_quaternions = bc.normializedQuat(sensor_ctx.camera_pose.quat) catch return null;
         const current_yaw = math.quaternionToEuler(current)[2] + mapped[5];
-        const look_q = math.clampRotationQuaternion(
-            control_ctx.camera_forward,
-            lookAtHeading(current_yaw),
-            bc.identity,
-            control_ctx.rotation_limit,
-        )
+        
+        // Calculate the new Quaternions based on the target , the limit angles and the direction of the camera
+        // and the current forward direction
+        const order : [3]usize  =. {2,0,1};
+        const axes: [3]Vector3 ={.{1,0,0}, .{0,1,0}, .{0,0,1}};
+        var new_quaternion : Vector4 = .{0,0,0,1} // Start with the identity quaternion trasnformation 
+        for(order)|i|{
+            if(control_ctx.rotation_limit[i] == 0) continue;
+            const angle = bc.axisAimAngle(axes[i], control_ctx.camera_forward,current_yaw) catch |err|switch (err) {
+                error.InvalidVector => continue,
+                else => |e| return e,
+            } orelse continue;
+        const clamped_forward  = try bc.forwardRotation(axes[i], std.math.clamp(angle,-control_ctx.rotation_limit[i], control_ctx.rotation_limit[i] ))
+        new_quaternion = try bc.normalizedQuat(math.quaternionMul(q,clamped_forward ));
+        }
+        var angular = bc.attitudeError(current_quaternions, new_quaternion);
+        angular[0] += mapped[3];
+        angular[1] += mapped[4];
+        
+        return .{mapped[0], mapped[1], mapped[2], angular[0], angular[1], angular[2]};
     };  
+
     // Stage 1.2: Calcualte the  poseError
-    var position_error = blk: {poseError()};// TODO
+    
+    var position_error = blk: {
+        const world_position_error = sensor_ctx.camera_pose.pos - control_ctx.target_position;
+        //TODO do the corresponding masking for the ok_axis_positions
+        const body_q = bc.normalizedQuat(sensor_ctx.camera_pose.quat) catch return .{0,0,0};
+        const body_translation_error = math.quaternionRotate((math.quaternionConjugate(body_q)),world_position_error );
+        const angular = attitudeForward //TODO continue and finish
+        return .{body_translation_error[0], body_translation_error[1], body_translation_error[2], angular[0], angular[1], angular[2]};
+        };// TODO
+
+
     //Stage 1.3 Calculate the Greedy Combination of Visual Data And Positional Data
     // Positional > VisualData > Default Zero value
-    var final_body_error: Vector6  = inline for (0..DOF3) |i| {
-        if (control_ctx.available_pose_axes[i]) {
-            out[i] = position[i];
-        } else if (visual) |vis| {
-            out[i] = vis[i];
-        } else {
-            out[i] = 0;
-        }
-    }
-
-
-
-
-
     
-
-
-
-
-
-
-
-
-
-
-
-
-
-    const timestamp_ns = ctx.frame.timestamp;
-    const dt: ?f64 = if (ctx.pid_prev_timestamp_ns) |previous| blk: {
-        const elapsed_ns = if (timestamp_ns >= previous) timestamp_ns - previous else 0;
-        ctx.pid_prev_timestamp_ns = timestamp_ns;
-        break :blk @as(f64, @floatFromInt(elapsed_ns)) * 1e-9;
-    } else blk: {
-        ctx.pid_prev_timestamp_ns = timestamp_ns;
-        break :blk null;
-    };
-
-    const tam_len = ctx.config.tam_len;
-    const tam_rows = ctx.config.tam[0..tam_len];
-    const camera_forward = ctx.config.camera_forward;
-    const rotation_limit = ctx.config.rotation_limit;
-    const thrust_direction = bc.ThrustDirections.fromTamLinearForces(tam_rows) catch unreachable;
-    const current = ctx.frame.camera_pose.quat;
-    const error_body: math.Vector3f = .{ body_error[0], body_error[1], body_error[2] };
-    const rot: math.Vector3f = .{ body_error[3], body_error[4], body_error[5] };
-    const delta = quaternionFromRotationVector(rot);
-    const current_q = bc.normalizedQuat(current) catch bc.identity;
-    var target_q = bc.normalizedQuat(math.quaternionMul(current_q, delta)) catch current_q;
-    const odom = ctx.config.odometry;
-    var desired_tilt: math.Vector3f = .{ 0, 0, 0 };
-    var force_error: math.Vector3f = .{ 0, 0, 0 };
-    const moments = bc.ThrustDirections.fromTamMoments(tam_rows) catch unreachable;
-    // Coverage swings a thruster onto a force component the map cannot produce.
-    const translation_command: math.Vector3f = blk: {
-        force_error = error_body;
-        const available = thrust_direction.alongThrust(error_body);
-        var force_body: math.Vector3f = .{ 0, 0, 0 };
-        inline for (0..3) |i| {
-            var rate: f64 = 0;
-            if (dt) |t| {
-                ctx.pid_sum_err[i] += available[i] * t;
-                rate = (error_body[i] - ctx.pid_prev_err[i]) / t;
-            }
-            force_body[i] = odom.kp[i] * error_body[i] + odom.ki[i] * ctx.pid_sum_err[i] + odom.kd[i] * rate;
-            ctx.pid_prev_err[i] = error_body[i];
-        }
-        const coverage = bc.coverForce(thrust_direction, moments, force_body, rotation_limit, camera_forward);
-        if (coverage.tilt) |tilt| desired_tilt = tilt.axis * @as(math.Vector3f, @splat(tilt.angle));
-        break :blk coverage.force;
-    };
-    // The tilt follows the reshaped force. Slew it so the attitude loop does not see a step.
-    const tilt_step = if (dt) |t| 0.8 * t else 0;
-    ctx.tilt_correction = slew3(ctx.tilt_correction, desired_tilt, tilt_step);
-    const tilt_len = math.length3f(ctx.tilt_correction);
-    if (tilt_len > 1e-4) {
-        const tilt_q = bc.forwardRotation(ctx.tilt_correction, tilt_len) catch bc.identity;
-        target_q = bc.normalizedQuat(math.quaternionMul(target_q, tilt_q)) catch target_q;
-    }
-    var attitude_error = bc.attitudeError(current_q, target_q) catch math.Vector3f{ 0, 0, 0 };
-    const attitude_axis = [3]bool{ ctx.frame.attitude_ok.x, ctx.frame.attitude_ok.y, ctx.frame.attitude_ok.z };
-    inline for (0..3) |i| {
-        if (!attitude_axis[i]) attitude_error[i] = 0;
-    }
-    const translation_body: math.Vector3f = blk: {
-        var force = thrust_direction.alongThrust(translation_command);
-        if (math.length3f(attitude_error) > odom.rotation_gate) {
-            force[0] = 0;
-            force[1] = 0;
-            //we doing zero out force[2] beause we always want to maintain the z axis.
-        }
-        break :blk force;
-    };
-    ctx.force_error = force_error;
-
-    var rotation: math.Vector3f = .{ 0, 0, 0 };
-    inline for (0..3) |i| {
-        const lane = i + 3;
-        if (attitude_axis[i]) {
-            var rate: f64 = 0;
-            if (dt) |t| {
-                rate = (attitude_error[i] - ctx.pid_prev_err[lane]) / t;
-                ctx.pid_sum_err[lane] += attitude_error[i] * t;
-            }
-            ctx.pid_prev_err[lane] = attitude_error[i];
-            rotation[i] = odom.kp[lane] * attitude_error[i] + odom.ki[lane] * ctx.pid_sum_err[lane] + odom.kd[lane] * rate;
+    var final_body_error: Vector6 = undefined;
+    inline for (0..DOF3) |i| {
+        if (control_ctx.available_pose_axes[i]) {
+            final_body_error[i] = position[i];
+        } else if (visual) |vis| {
+            final_body_error[i] = vis[i];
         } else {
-            ctx.pid_sum_err[lane] = 0;
-            ctx.pid_prev_err[lane] = 0;
+            final_body_error[i] = 0;
         }
     }
-    const input: math.Vector6f = .{
-        translation_body[0], translation_body[1], translation_body[2],
-        rotation[0],         rotation[1],         rotation[2],
-    };
-    var thruster_math: [MissionConfig.thruster_count]f64 = undefined;
-    _ = math.tamToThrusters(
-        tam_rows,
-        input,
-        ctx.config.thrustor_saturate,
-        5.0,
-        thruster_math[0..tam_len],
-    );
-    for (thruster_math[0..tam_len], thruster_buffer[0..tam_len]) |value, *out| out.* = @floatCast(value);
-    telemetry_frame.clear_screen = ctx.config.clear_print_stuff;
-    telemetry_frame.has_dt = dt != null;
-    telemetry_frame.dt = MissionIO.telemetryFloat(dt orelse 0);
-    telemetry_frame.kp = MissionIO.telemetryVec6(odom.kp);
-    telemetry_frame.ki = MissionIO.telemetryVec6(odom.ki);
-    telemetry_frame.kd = MissionIO.telemetryVec6(odom.kd);
-    var telemetry_tam: [MissionConfig.thruster_count][MissionConfig.tam_cols]f32 = @splat(@splat(0));
-    for (ctx.config.tam[0..tam_len], 0..) |row, index| {
-        telemetry_tam[index] = MissionIO.telemetryVec6(row);
-    }
-    telemetry_frame.tam = telemetry_tam;
-    telemetry_frame.tam_len = @intCast(tam_len);
-    telemetry_frame.control_pose = MissionIO.telemetryVec6(math.poseTo6f(ctx.frame.camera_pose));
-    telemetry_frame.translation_error = MissionIO.telemetryVec3(error_body);
-    telemetry_frame.target_orientation = MissionIO.telemetryQuat(ctx.target_orientation);
-    telemetry_frame.target_quaternion = MissionIO.telemetryQuat(target_q);
-    telemetry_frame.attitude_error = MissionIO.telemetryVec3(attitude_error);
-    telemetry_frame.rotation_limit = MissionIO.telemetryVec3(rotation_limit);
-    telemetry_frame.input = MissionIO.telemetryVec6(input);
-    return thruster_buffer[0..tam_len];
+
+
+
+
+// Stage 2: Calculate the directions  we can move based on the Thruster Allocation Matrix
+//          and calculate the Tilt Angles if we are underactuated for linear direction forces
+
+    const moments = bc.ThrusterDirections.FromTalMoments(taw_rows)
+   //TODO: Calculate the other stufff related to tilting and force Converage
+
+
+
+
+
+
+// Stage 3: Convert the Force Vectors to a mapped Thruster Force
+        //TODO : Make the TAM multiplication
+
 }
 
 
+fn perceptionProcessing()void {
+
+}
+
+var controller_context : ControlContext = undefined;
+var sensor_context : Auv.Frame = undefined;
+var mission_context : MissionContext = undefined;
 pub fn init() void{
-
+//TODO initialize all the contexts
 }
+
+
+pub fn Runtime(comptime Platform: type) type{
+    return struct{
+        platform: Platform,
+
+
+        fn SuperLoop() void{
+            while(true){
+                try io.receiveControls(&context , &config);
+                try io.receiveSensorFrames(&context, &config);
+                try perceptionProcessing(&context)
+                try controlUpdate(*mission_context,controller_context, sensor_context);
+                try io.publish(&context, &config);
+
+    }
+
+
+        }
+
+    }
+}
+
 
 pub fn SuperLoop() void {
 
@@ -291,7 +264,8 @@ pub fn SuperLoop() void {
 
         try io.receiveControls(&context , &config);
         try io.receiveSensorFrames(&context, &config);
-        try controlUpdate(&context, &config);
+        try perceptionProcessing(&context)
+        try controlUpdate(*mission_context,controller_context, sensor_context);
 
         try io.publish(&context, &config);
 
