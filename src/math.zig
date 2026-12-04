@@ -317,3 +317,13 @@ pub fn debug6f(comptime s: []const u8, v: Vector6f) void {
         v[0], v[1], v[2], v[3], v[4], v[5],
     });
 }
+
+
+
+// pub fn lookWithinLimits(forward_body: Vec3, look_world: Vec3, reference_q: Quat, max_abs: Vec3) Error!Quat {
+pub fn clampRotationQuaternion(
+    forward_body: Vec3,
+    look_world: Vec3,
+    references_q : Quaternionf,
+    max_rotatons
+    )
