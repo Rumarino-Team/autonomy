@@ -36,3 +36,25 @@ pub const Event = struct{
     kind: Kind,
 };
 
+
+
+
+pub const Platform = struct {
+    clock: Clock,
+    memory: Memory,
+    events: Events,
+    io: Io,
+    system: System
+};
+
+
+
+pub const Io = struct {
+    uart: Uart,
+    spi: Spi,
+    i2c : I2c,
+    gpioL: Gpio,
+    pwm: Pwm,
+    network: Network,
+    storage: Storage,
+};

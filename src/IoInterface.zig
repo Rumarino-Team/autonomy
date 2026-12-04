@@ -13,5 +13,25 @@
 
 
 
+const MissionIO = @This();
+
+
+
+
+pub fn init() MissionIO{
+    return .{};
+}
+
+
+pub fn ingress()void {
+
+    self: *MissionIO,
+    platform: anytype,
+    ctx: *MissionContext,
+
+}
+
+
+
 
 
