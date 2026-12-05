@@ -5,6 +5,18 @@ const std = @import("std");
 const bc = @import("BodyControl.zig");
 const IO = @import("IoInterface.zig");
 
+const simulator_enabled = @import("build_options").simulator;
+const SimSession = if (simulator_enabled) @import("simulator/Session.zig") else StubSession;
+
+const StubSession = struct {
+    pub fn setThrusters(_: *@This(), _: *const [thruster_count]f32) !void {
+        return error.SimulatorNotBuilt;
+    }
+    pub fn nextFrame(_: *@This(), _: *Auv.Frame) !void {
+        return error.SimulatorNotBuilt;
+    }
+};
+
 pub const Vector3 = math.Vector3f; // Position and rotation
 pub const Vector2 = math.Vector2f; // 2d image points
 pub const Vector4 = math.Quaternionf; // Quaternions
@@ -99,15 +111,19 @@ const ControlContext = struct{
     ibvs_interaction: [DOF6][DOF3]f64,
     goal_dist_threshold: f64,
     thrustor_saturate: f64,
+    /// Written by a peer. Copied onto `thrusters` while the mission is `thruster_control`.
+    commanded_thrusters: [8]f64,
     thrusters: [8]f64,
 
     pub const io = .{
         .target_position = IO.Access.controllable,
         .target_orientation = IO.Access.controllable,
+        .translation = IO.Access.controllable,
         .desired_2d_position = IO.Access.controllable,
         .desired_2d_object_height = IO.Access.controllable,
         .available_pose_axes = IO.Access.controllable,
         .odometry = IO.Access.controllable,
+        .commanded_thrusters = IO.Access.controllable,
         .force_error = IO.Access.runtime,
         .thrusters = IO.Access.runtime,
     };
@@ -126,13 +142,36 @@ pub const MissionId = enum(u8) {
     thruster_control,
 };
 
+pub const MissionKind = enum(u8) {
+    point,
+    object,
+};
+
+pub const MissionManeuver = enum(u8) {
+    move,
+    pass,
+    circle,
+};
+
+/// One operator request. No `io` of its own, so the mission endpoint carries it as a single field.
+pub const MissionRequest = struct {
+    kind: MissionKind,
+    maneuver: MissionManeuver,
+    position: Vector3,
+    look_direction: Vector3,
+    object_class: u8,
+    pending: bool,
+};
+
 const MissionContext = struct {
     step: []const u8,
     goal_queue_buf: [100]Goal = @splat(std.mem.zeroes(Goal)),
     queue: std.Deque(Goal) = undefined,
     mission_id: MissionId,
+    request: MissionRequest,
     pub const io = .{
         .mission_id = IO.Access.controllable,
+        .request = IO.Access.controllable,
     };
 };
 
@@ -227,13 +266,17 @@ pub fn controlUpdate(control_ctx: *ControlContext, sensor_ctx: *Auv.Frame) Contr
     const visual = visualCommand(control_ctx, sensor_ctx, current);
     const pose = poseCommand(control_ctx, sensor_ctx, current);
 
-    // Pose translation wins per axis. The merged quaternion is pose, else visual, else current.
+    // A commanded body translation replaces pose and vision. Otherwise pose wins per axis.
     var translation: Vector3 = .{ 0, 0, 0 };
-    inline for (0..DOF3) |i| {
-        if (control_ctx.available_pose_axes[i]) {
-            translation[i] = pose.translation[i];
-        } else if (visual) |command| {
-            translation[i] = command.translation[i];
+    if (control_ctx.translation) |command| {
+        translation = command;
+    } else {
+        inline for (0..DOF3) |i| {
+            if (control_ctx.available_pose_axes[i]) {
+                translation[i] = pose.translation[i];
+            } else if (visual) |command| {
+                translation[i] = command.translation[i];
+            }
         }
     }
     const pose_attitude = control_ctx.available_pose_axes[3] or control_ctx.available_pose_axes[4] or control_ctx.available_pose_axes[5];
@@ -350,92 +393,291 @@ pub fn controlUpdate(control_ctx: *ControlContext, sensor_ctx: *Auv.Frame) Contr
 
 
 
-fn perceptionProcessing(sensor_ctx: *SensorContext, perception_ctx: *PerceptionContext)void {
+pub const Context = struct {
+    sensor: SensorContext,
+    perception: PerceptionContext,
+    control: ControlContext,
+    mission: MissionContext,
+};
 
-    // Implement the transformation and computation of data 
-    // to have the sensors data and convert them to high level perception data
+const Protocol = IO.RoboticsProtocol;
 
+fn packetCapacity(comptime tx: type, comptime rx: type) usize {
+    const tx_bytes: usize = tx.encoded_size;
+    const rx_bytes: usize = rx.encoded_size;
+    const payload = if (tx_bytes > rx_bytes) tx_bytes else rx_bytes;
+    return Protocol.header_size + payload + Protocol.trailer_size;
 }
 
-fn NetworkControl(devices: Devices, mission_ctx: *MissionContext,
-control_ctx: *ControlContext
-) void{
-    // Get the data from an endpoint and update the data of the context 
-}
+const control_tx = IO.Schema(.{ .Data = ControlContext, .selection = .published }, .tx);
+const control_rx = IO.Schema(.{ .Data = ControlContext, .selection = .controllable }, .rx);
+pub const control_packet_capacity = packetCapacity(control_tx, control_rx);
+pub const ControlChannel = IO.LocalChannel(control_packet_capacity);
+pub const ControlEndpoint = IO.Endpoint(ControlChannel, Protocol,
+    .{ .Data = ControlContext, .selection = .published },
+    .{ .Data = ControlContext, .selection = .controllable });
 
+const mission_schema = IO.Schema(.{ .Data = MissionContext, .selection = .controllable }, .tx);
+pub const mission_packet_capacity = packetCapacity(mission_schema, mission_schema);
+pub const MissionChannel = IO.LocalChannel(mission_packet_capacity);
+pub const MissionEndpoint = IO.Endpoint(MissionChannel, Protocol,
+    .{ .Data = MissionContext, .selection = .controllable },
+    .{ .Data = MissionContext, .selection = .controllable });
 
-fn NetworkPublish(devices: Devices){
-    // Publish the data to an sending endpoint
-}
+const perception_schema = IO.Schema(.{ .Data = PerceptionContext, .selection = .runtime }, .tx);
+pub const perception_packet_capacity = packetCapacity(perception_schema, perception_schema);
+pub const PerceptionChannel = IO.LocalChannel(perception_packet_capacity);
+pub const PerceptionEndpoint = IO.Endpoint(PerceptionChannel, Protocol,
+    .{ .Data = PerceptionContext, .selection = .runtime },
+    .{ .Data = PerceptionContext, .selection = .runtime });
 
-
-fn ReceiveSensorFrames()
-
+pub const PresentFn = *const fn (*State, *anyopaque) anyerror!void;
 
 pub const Devices = struct {
-
-    front_camera: Camera(V4L2Driver),
-    bottom_camera: Camera(V4L2Driver),
-
-    arduino: Endpoint(
-        SerialChannel,
-        RoboticsProtocol,
-        ActuatorCommand,
-        SensorData,
-        BinaryCodec,
-    ),
-
-    telemetry: Endpoint(
-        UdpChannel,
-        TelemetryProtocol,
-        TelemetryData,
-        ViewerCommand,
-        BinaryCodec,
-    ),
+    simulator: ?*SimSession = null,
+    control: ?*ControlEndpoint = null,
+    mission: ?*MissionEndpoint = null,
+    perception: ?*PerceptionEndpoint = null,
+    /// Draws the frame after it is published. Absent when the process is headless.
+    present: ?PresentFn = null,
+    present_ctx: ?*anyopaque = null,
 };
 
-
-pub const DeviceOperation = union(enum) {
-    standard: std.Io.Operation,
-
-    spi_transfer: SpiTransfer,
-    i2c_transfer: I2cTransfer,
-
-    camera_acquire: CameraAcquire,
-    camera_release: CameraRelease,
-
-    gpio_read: GpioRead,
-    gpio_write: GpioWrite,
-
-    dma_transfer: DmaTransfer,
+pub const State = struct {
+    io: std.Io,
+    devices: Devices,
+    context: Context,
+    /// Latest sensor frame. Perception and control read it after `receiveSensorFrames`.
+    frame: Auv.Frame,
 };
 
-var controller_context : ControlContext = undefined;
-var sensor_context : Auv.Frame = undefined;
-var mission_context : MissionContext = undefined;
-
-
-
-pub fn init() void{
-//TODO initialize all the contexts
+pub fn init(io: std.Io) State {
+    var state: State = .{
+        .io = io,
+        .devices = .{},
+        .context = std.mem.zeroes(Context),
+        .frame = std.mem.zeroes(Auv.Frame),
+    };
+    state.context.mission.step = "";
+    state.context.mission.queue = .initBuffer(&state.context.mission.goal_queue_buf);
+    return state;
 }
 
-
-
-pub fn SuperLoop() void {
-
-    while(true){
-
-        try NetworkControl(&context , &config);
-        try receiveSensorFrames(&context, &config);
-        try perceptionProcessing(&context, );
-        try controlUpdate(controller_context, sensor_context);
-        try NetworkPublish(&context, &config);
-
+fn networkControl(state: *State) !void {
+    if (state.devices.control) |endpoint| {
+        _ = try endpoint.receiveInto(state.io, &state.context.control);
     }
-
+    if (state.devices.mission) |endpoint| {
+        _ = try endpoint.receiveInto(state.io, &state.context.mission);
+    }
 }
 
+fn receiveSensorFrames(state: *State) !void {
+    if (state.devices.simulator) |session| {
+        var command: [thruster_count]f32 = @splat(0);
+        for (state.context.control.thrusters, &command) |value, *out| out.* = @floatCast(value);
+        try session.setThrusters(&command);
+        try session.nextFrame(&state.frame);
+    }
+    const frame = &state.frame;
+    state.context.sensor.imu_frame = .{
+        .accel = frame.accel,
+        .gyro = frame.gyro,
+        .imu_quat = frame.imu_quat,
+    };
+}
+
+fn rememberById(comptime T: type, stored: []T, len: *u8, incoming: T) void {
+    const count: usize = len.*;
+    for (stored[0..count]) |*seen| {
+        if (seen.id == incoming.id) {
+            seen.* = incoming;
+            return;
+        }
+    }
+    if (count < stored.len) {
+        stored[count] = incoming;
+        len.* += 1;
+    }
+}
+
+fn perceptionProcessing(state: *State) !void {
+    const frame = &state.frame;
+    const perception = &state.context.perception;
+    const objects_len = @min(@as(usize, frame.objects_len), frame.objects.len);
+    const boxes_len = @min(@as(usize, frame.objects2d_len), frame.objects2d.len);
+    for (frame.objects[0..objects_len]) |object| {
+        rememberById(Auv.Object, &perception.persistent_objects_array, &perception.seen_objects_len, object);
+    }
+    for (frame.objects2d[0..boxes_len]) |object| {
+        rememberById(Auv.Object2d, &perception.persistent_2d_objects_array, &perception.seen_objects2d_len, object);
+    }
+}
+
+fn control(state: *State) !void {
+    if (state.context.mission.mission_id == .thruster_control) {
+        state.context.control.thrusters = state.context.control.commanded_thrusters;
+        return;
+    }
+    _ = controlUpdate(&state.context.control, &state.frame);
+}
+
+fn publish(endpoint: anytype, io: std.Io, source: anytype) !void {
+    endpoint.send(io, source) catch |err| switch (err) {
+        error.WouldBlock => {},
+        else => return err,
+    };
+}
+
+fn networkPublish(state: *State) !void {
+    if (state.devices.control) |endpoint| try publish(endpoint, state.io, &state.context.control);
+    if (state.devices.perception) |endpoint| try publish(endpoint, state.io, &state.context.perception);
+    if (state.devices.present) |present| {
+        if (state.devices.present_ctx) |ctx| try present(state, ctx);
+    }
+}
+
+pub fn tick(state: *State) !void {
+    try networkControl(state);
+    try receiveSensorFrames(state);
+    try perceptionProcessing(state);
+    try control(state);
+    try networkPublish(state);
+}
+
+pub fn exampleMission(state: *State) !void {
+    while (true) try tick(state);
+}
+
+test "tick keeps seen objects and thrusts toward the target" {
+    var state = init(std.testing.io);
+    state.frame.accel = .{ 1, 2, 3 };
+    state.frame.gyro = .{ 4, 5, 6 };
+    state.frame.imu_quat = .{ 0, 0, 0, 1 };
+    state.frame.camera_pose = .{ .pos = .{ 0, 0, 0 }, .quat = .{ 0, 0, 0, 1 } };
+    state.frame.attitude_ok = .{ .x = true, .y = true, .z = true };
+    state.frame.objects_len = 1;
+    state.frame.objects[0] = .{
+        .bbox = .{
+            .pose = .{ .pos = .{ 2, 0, 0 }, .quat = .{ 0, 0, 0, 1 } },
+            .size = .{ 1, 1, 1 },
+        },
+        .id = 4,
+        .cls = 2,
+    };
+    state.context.control.target_position = .{ 1, 0, 0 };
+    state.context.control.target_orientation = .{ 0, 0, 0, 1 };
+    state.context.control.available_pose_axes[0] = true;
+    state.context.control.camera_forward = .{ 0, 1, 0 };
+    state.context.control.rotation_limit = .{ 1, 1, 1 };
+    state.context.control.thrustor_saturate = 5;
+    state.context.control.odometry = .{
+        .rotation_gate = 1,
+        .kp = .{ 1, 1, 1, 0, 0, 0 },
+        .ki = .{ 0, 0, 0, 0, 0, 0 },
+        .kd = .{ 0, 0, 0, 0, 0, 0 },
+    };
+    state.context.control.tam[0] = .{ 1, 0, 0, 0, 0, 0 };
+    state.context.control.tam_len = 1;
+    state.context.mission.mission_id = .teleop;
+
+    try tick(&state);
+    try std.testing.expectEqual(Vector3{ 1, 2, 3 }, state.context.sensor.imu_frame.accel);
+    try std.testing.expectEqual(Vector3{ 4, 5, 6 }, state.context.sensor.imu_frame.gyro);
+    try std.testing.expectEqual(@as(u8, 1), state.context.perception.seen_objects_len);
+    try std.testing.expectEqual(@as(u32, 4), state.context.perception.persistent_objects_array[0].id);
+
+    state.frame.objects[0].bbox.pose.pos = .{ 3, 0, 0 };
+    try tick(&state);
+    try std.testing.expectEqual(@as(u8, 1), state.context.perception.seen_objects_len);
+    try std.testing.expectEqual(Vector3{ 3, 0, 0 }, state.context.perception.persistent_objects_array[0].bbox.pose.pos);
+    try std.testing.expect(state.context.control.thrusters[0] > 0);
+}
+
+/// Same fields, names, and order as the published control selection.
+/// It has no `io`, so a peer can receive the runtime outputs the robot sends.
+const PublishedControl = struct {
+    target_position: Vector3,
+    target_orientation: Vector4,
+    translation: ?Vector3,
+    available_pose_axes: [6]bool,
+    force_error: Vector3,
+    desired_2d_position: Vector2,
+    desired_2d_object_height: f64,
+    odometry: OdometryPid,
+    commanded_thrusters: [8]f64,
+    thrusters: [8]f64,
+};
+
+const PeerControlEndpoint = IO.Endpoint(ControlChannel, Protocol,
+    .{ .Data = ControlContext, .selection = .controllable },
+    .{ .Data = PublishedControl });
+
+test "local channel commits teleop and publishes thrust" {
+    var to_peer: IO.PacketSlot(control_packet_capacity) = .{};
+    var to_robot: IO.PacketSlot(control_packet_capacity) = .{};
+    var robot = ControlEndpoint.init(.{ .tx = &to_peer, .rx = &to_robot });
+    var peer = PeerControlEndpoint.init(.{ .tx = &to_robot, .rx = &to_peer });
+
+    var mission_to_peer: IO.PacketSlot(mission_packet_capacity) = .{};
+    var mission_to_robot: IO.PacketSlot(mission_packet_capacity) = .{};
+    var mission_robot = MissionEndpoint.init(.{ .tx = &mission_to_peer, .rx = &mission_to_robot });
+    var mission_peer = MissionEndpoint.init(.{ .tx = &mission_to_robot, .rx = &mission_to_peer });
+
+    var state = init(std.testing.io);
+    state.devices.control = &robot;
+    state.devices.mission = &mission_robot;
+    state.frame.camera_pose = .{ .pos = .{ 0, 0, 0 }, .quat = .{ 0, 0, 0, 1 } };
+    state.frame.attitude_ok = .{ .x = true, .y = true, .z = true };
+    state.context.control.camera_forward = .{ 0, 1, 0 };
+    state.context.control.rotation_limit = .{ 1, 1, 1 };
+    state.context.control.thrustor_saturate = 5;
+    state.context.control.tam[0] = .{ 1, 0, 0, 0, 0, 0 };
+    state.context.control.tam_len = 1;
+
+    var command = std.mem.zeroes(ControlContext);
+    command.translation = .{ 1, 0, 0 };
+    command.target_orientation = .{ 0, 0, 0, 1 };
+    command.odometry = .{
+        .rotation_gate = 1,
+        .kp = .{ 1, 1, 1, 0, 0, 0 },
+        .ki = .{ 0, 0, 0, 0, 0, 0 },
+        .kd = .{ 0, 0, 0, 0, 0, 0 },
+    };
+    try peer.send(state.io, &command);
+
+    var mission_command = std.mem.zeroes(MissionContext);
+    mission_command.mission_id = .teleop;
+    mission_command.request = .{
+        .kind = .point,
+        .maneuver = .move,
+        .position = .{ 1, 2, 3 },
+        .look_direction = .{ 0, 1, 0 },
+        .object_class = 4,
+        .pending = true,
+    };
+    try mission_peer.send(state.io, &mission_command);
+
+    try tick(&state);
+    try std.testing.expectEqual(Vector3{ 1, 0, 0 }, state.context.control.translation.?);
+    try std.testing.expectEqual(Vector4{ 0, 0, 0, 1 }, state.context.control.target_orientation);
+    try std.testing.expect(state.context.mission.request.pending);
+    try std.testing.expectEqual(Vector3{ 1, 2, 3 }, state.context.mission.request.position);
+    try std.testing.expectEqual(MissionId.teleop, state.context.mission.mission_id);
+
+    var published = std.mem.zeroes(PublishedControl);
+    try std.testing.expect(try peer.receiveInto(state.io, &published));
+    try std.testing.expectEqual(Vector3{ 1, 0, 0 }, published.force_error);
+    try std.testing.expect(published.thrusters[0] > 0);
+}
+
+test "thruster control keeps the commanded outputs" {
+    var state = init(std.testing.io);
+    state.context.mission.mission_id = .thruster_control;
+    state.context.control.commanded_thrusters[0] = 0.5;
+    try tick(&state);
+    try std.testing.expectEqual(@as(f64, 0.5), state.context.control.thrusters[0]);
+}
 
 comptime {
     _ = IO.Schema(.{ .Data = SensorContext, .selection = .runtime }, .tx);

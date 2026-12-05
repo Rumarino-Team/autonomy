@@ -1,85 +1,122 @@
 const std = @import("std");
-const MissionContext = @import("MissionContext.zig");
+const MissionConfig = @import("MissionConfig.zig");
+const runtime = @import("runtime.zig");
+const missions = @import("runtime_missions.zig");
 
 const simulator_enabled = @import("build_options").simulator;
 
-test {
-    std.testing.refAllDecls(@import("BodyControl.zig"));
-    std.testing.refAllDecls(@import("Serial.zig"));
-    std.testing.refAllDecls(MissionContext);
+pub fn main(init: std.process.Init) !void {
+    if (comptime simulator_enabled) {
+        try run(init);
+    } else {
+        std.log.err("the runtime simulator requires -Dsimulator", .{});
+        return error.SimulatorNotBuilt;
+    }
 }
 
-pub fn main(init: std.process.Init) !void {
-    const process_allocator = init.arena.allocator();
-    const args = try init.minimal.args.toSlice(process_allocator);
-    var windowed = simulator_enabled;
+fn run(init: std.process.Init) !void {
+    const SimSession = @import("simulator/Session.zig");
+    const allocator = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(allocator);
+    var headless = false;
     for (args[1..]) |arg| {
-        if (std.mem.eql(u8, arg, "--headless") and simulator_enabled) {
-            windowed = false;
+        if (std.mem.eql(u8, arg, "--headless")) {
+            headless = true;
         } else {
             std.log.err("unknown argument: {s}", .{arg});
             return error.UnknownArgument;
         }
     }
-    var context: MissionContext = undefined;
-    try context.initProcess(process_allocator, init.io, windowed);
-    defer context.deinitProcess();
-    const telemetry = context.telemetry;
 
-    // Reuse mission storage across restarts without resetting the process arena.
-    var mission_arena = std.heap.ArenaAllocator.init(process_allocator);
-    defer mission_arena.deinit();
-    var run_mission = true;
-    while (true) {
-        if (run_mission) {
-            run_mission = false;
-            defer _ = mission_arena.reset(.retain_capacity);
-            runMission(mission_arena.allocator(), &context) catch |err| switch (@as(anyerror, err)) {
-                error.WindowClosed => return,
-                error.MissionRestart => run_mission = true,
-                error.MissionStopped => telemetry.result = .stopped,
-                else => {
-                    telemetry.result = .failed;
-                    telemetry.report(err);
-                },
-            };
-        } else {
-            context.serviceWithoutFrame() catch |err| switch (@as(anyerror, err)) {
-                error.WindowClosed => return,
-                error.MissionRestart => run_mission = true,
-                error.MissionStopped => telemetry.result = .stopped,
-                else => return err,
-            };
-            if (!run_mission) try std.Io.sleep(init.io, .fromMilliseconds(10), .awake);
-        }
+    const config = MissionConfig.compiledProfile(.mujoco_sim);
+    var session: SimSession = undefined;
+    try session.init(allocator, init.io, config, config.tam_len, !headless);
+    defer session.deinit();
+
+    var view: ?Embedded = null;
+    if (!headless) {
+        view = Embedded.open(allocator, &session) catch |err| {
+            std.log.err("could not open the simulator visualizer ({s}); use --headless to run without a display", .{@errorName(err)});
+            return err;
+        };
     }
+    defer if (view) |*embedded| embedded.close();
+
+    var state = runtime.init(init.io);
+    applyPreset(&state, config);
+    state.devices.simulator = &session;
+    if (view) |*embedded| {
+        embedded.draw.cache = &embedded.cache;
+        state.devices.present = Embedded.present;
+        state.devices.present_ctx = embedded;
+    }
+
+    std.log.info("runtime robosub: {s} in {s}", .{
+        try config.sim_robot.slice(),
+        try config.sim_scene.slice(),
+    });
+    try missions.robosubMission(&state);
 }
 
-fn runMission(allocator: std.mem.Allocator, context: *MissionContext) !void {
-    const telemetry = context.telemetry;
-    std.Io.random(context.io, std.mem.asBytes(&telemetry.run_id));
-    telemetry.run_id |= 1;
-    telemetry.state = .starting;
-    telemetry.result = .none;
-    telemetry.last_error = .{};
-    telemetry.clearCommands();
-    defer {
-        context.telemetry_frame = std.mem.zeroes(@TypeOf(context.telemetry_frame));
-        telemetry.state = .idle;
-        telemetry.clearCommands();
-    }
-    try context.init(allocator);
-    defer context.deinit();
+const Embedded = struct {
+    const Visualizer = @import("Visualizer.zig");
+    const MeshCache = @import("simulator/VisualizerMeshCache.zig");
 
-    try context.yieldUntilNextFrameAndUpdate();
-    context.target_position = context.frame.camera_pose.pos;
-    telemetry.state = .running;
-    switch (context.config.mission_id) {
-        .prequalify_coco => try @import("missions.zig").cocoMission(context),
-        .prequalify_robosub => try @import("missions.zig").robosubMission(context),
-        .teleop => try @import("missions.zig").teleopMission(context),
-        .mission_control => try @import("missions.zig").missionControl(context),
-        .thruster_control => try @import("missions.zig").thrusterControl(context),
+    viewer: Visualizer,
+    cache: MeshCache.VisualizerMeshCache,
+    draw: MeshCache.DrawContext,
+
+    fn open(allocator: std.mem.Allocator, session: anytype) !Embedded {
+        var embedded: Embedded = .{
+            .viewer = try Visualizer.init(),
+            .cache = undefined,
+            .draw = .{ .cache = undefined, .bodies = &.{} },
+        };
+        errdefer embedded.viewer.deinit();
+        embedded.cache = try MeshCache.VisualizerMeshCache.init(allocator, &session.scene);
+        return embedded;
     }
-    telemetry.result = .completed;
+
+    fn close(self: *Embedded) void {
+        self.cache.deinit();
+        self.viewer.deinit();
+    }
+
+    fn present(state: *runtime.State, ctx: *anyopaque) !void {
+        const self: *Embedded = @ptrCast(@alignCast(ctx));
+        if (Visualizer.shouldClose()) return error.WindowClosed;
+        if (state.devices.simulator) |session| self.draw.bodies = session.bodyStates();
+        self.viewer.tick(state.frame.camera_pose, .{ .ctx = &self.draw, .draw = MeshCache.drawEmbedded });
+    }
+};
+
+fn applyPreset(state: *runtime.State, config: *const MissionConfig.MissionConfig) void {
+    const control = &state.context.control;
+    control.camera_forward = config.camera_forward;
+    control.rotation_limit = config.rotation_limit;
+    control.tam = config.tam;
+    control.tam_len = config.tam_len;
+    control.odometry = .{
+        .rotation_gate = config.odometry.rotation_gate,
+        .kp = config.odometry.kp,
+        .ki = config.odometry.ki,
+        .kd = config.odometry.kd,
+    };
+    control.ibvs_center_deadband = config.ibvs.center_deadband;
+    control.ibvs_target_height = config.ibvs.target_height;
+    control.desired_2d_object_height = config.ibvs.target_height;
+    control.ibvs_interaction_cols = config.ibvs.interaction_cols;
+    for (&control.ibvs_interaction, config.ibvs.interaction) |*dst, row| {
+        dst.* = .{ row[0], row[1], row[2] };
+    }
+    control.goal_dist_threshold = config.goal_dist_threshold;
+    control.thrustor_saturate = config.thrustor_saturate;
+    control.target_orientation = .{ 0, 0, 0, 1 };
+    state.context.mission.mission_id = .prequalify_robosub;
+}
+
+test {
+    std.testing.refAllDecls(@import("runtime.zig"));
+    std.testing.refAllDecls(@import("runtime_missions.zig"));
+    std.testing.refAllDecls(@import("BodyControl.zig"));
 }

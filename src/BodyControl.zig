@@ -26,61 +26,6 @@ pub fn forwardRotation(forward_body: Vec3, alpha: f64) Error!Quat {
     return .{ v[0], v[1], v[2], std.math.cos(alpha / 2) };
 }
 
-fn shortestArc(from: Vec3, to: Vec3) Error!Quat {
-    const c = std.math.clamp(math.dot3f(from, to), -1, 1);
-    const v = math.cross3f(from, to);
-    // atan2 remains accurate near parallel and antiparallel directions.
-    const s = math.length3f(v);
-    if (s > vec_eps) return forwardRotation(v * @as(Vec3, @splat(1 / s)), std.math.atan2(s, c));
-    if (c >= 0) return identity;
-    // Exactly opposite: deterministic perpendicular axis; no unique shortest axis exists.
-    const ax = @abs(from[0]);
-    const ay = @abs(from[1]);
-    const az = @abs(from[2]);
-    const seed: Vec3 = if (ay < ax and ay <= az)
-        .{ 0, 1, 0 }
-    else if (az < ax and az < ay)
-        .{ 0, 0, 1 }
-    else
-        .{ 1, 0, 0 };
-    const axis = math.cross3f(from, seed);
-    const axis_len = math.length3f(axis);
-    if (!std.math.isFinite(axis_len) or axis_len <= vec_eps) return error.InvalidVector;
-    return forwardRotation(math.normalize3f(axis), std.math.pi);
-}
-
-/// Align camera forward with look_world, then rotate alpha around BODY forward.
-/// reference_q defines alpha=0: shortest alignment from reference's forward to look.
-/// q_target = q_align_world * reference_q * q_extra_body.
-/// A fixed reference gives a fixed zero-twist convention. Passing current_q instead
-/// makes alpha an increment relative to the newly aligned current orientation.
-/// No movement constraints are selected or solved here.
-pub fn targetQuaternion(forward_body: Vec3, look_world: Vec3, alpha: f64, reference_q: Quat) Error!Quat {
-    const forward_len = math.length3f(forward_body);
-    if (!std.math.isFinite(forward_len) or forward_len <= vec_eps) return error.InvalidVector;
-    const f = math.normalize3f(forward_body);
-    const look_len = math.length3f(look_world);
-    if (!std.math.isFinite(look_len) or look_len <= vec_eps) return error.InvalidVector;
-    const l = math.normalize3f(look_world);
-    const reference = try normalizedQuat(reference_q);
-    const alignment = try shortestArc(math.quaternionRotate(reference, f), l);
-    return normalizedQuat(math.quaternionMul(math.quaternionMul(alignment, reference), try forwardRotation(f, alpha)));
-}
-
-/// Rotate `reference_q` only about `axis_body` so `forward_body` points as close as
-/// that one axis allows to `look_world`. The axis is in the reference body frame.
-/// `q_target = reference_q * q_axis`. Yaw from a level hull is axis `{0, 0, 1}` and
-/// `reference_q` identity. Pitch is `{1, 0, 0}`. Roll about the camera is `forward_body`.
-/// Returns `reference_q` when the look direction is parallel to the axis.
-/// Returns `InvalidVector` when the forward axis is parallel to the rotation axis.
-pub fn targetAboutAxis(axis_body: Vec3, forward_body: Vec3, look_world: Vec3, reference_q: Quat) Error!Quat {
-    const reference = try normalizedQuat(reference_q);
-    const angle = try axisAimAngle(axis_body, forward_body, look_world, reference) orelse return reference;
-    const axis_len = math.length3f(axis_body);
-    if (!std.math.isFinite(axis_len) or axis_len <= vec_eps) return error.InvalidVector;
-    return normalizedQuat(math.quaternionMul(reference, try forwardRotation(math.normalize3f(axis_body), angle)));
-}
-
 /// Point `forward_body` at `look_world` using only body X, then Z, then Y, each clamped
 /// to `±max_abs`. Heading (Z) is solved first, then nod (X), then twist (Y).
 /// A zero limit leaves that axis at `reference_q`.
@@ -295,11 +240,4 @@ pub fn attitudeError(current_q: Quat, target_q: Quat) Error!Vec3 {
     const s = math.length3f(v);
     if (s < vec_eps) return v * @as(Vec3, @splat(2));
     return v * @as(Vec3, @splat(2 * std.math.atan2(s, e[3]) / s));
-}
-
-/// Your TAM convention: one row per motor, six columns per row. No output limiting.
-pub fn mix(comptime motor_count: usize, rows: [motor_count]math.Vector6f, c: math.Vector6f) [motor_count]f64 {
-    var out: [motor_count]f64 = undefined;
-    _ = math.tamMul(&rows, c, &out);
-    return out;
 }
