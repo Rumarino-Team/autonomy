@@ -47,7 +47,14 @@ const IMUFrame = struct{
     imu_quat: Vector4,
 };
 
+const CameraFrame = struct{
+    buff: []u8,
+};
 
+const SensorContext = struct{
+    imu_frame :IMUFrame,
+    camara_frame: CamaraFrame,
+};
 
 
 const PerceptionContext: struct {
@@ -97,11 +104,13 @@ const ControlContext = struct{
     camera_forward: Vector3,
 
     tam: [8]Vector6,
+    tam_len: u8,
     odometry: struct{
     rotation_gate: f64,
     kp: Vector6,
     ki: Vector6,
     kd: Vector6,
+
     },
 
 
@@ -112,6 +121,29 @@ const ControlContext = struct{
     ibvs_interaction: [DOF6][DOF3]f64,
     goal_dist_threshold: f64,
     thrustor_saturate: f64,
+
+
+      pub const io = .{
+        .target_position = FieldMetadata{
+            .access = .controllable,
+            .wire_scalar = f32,
+        },
+        .kp = FieldMetadata{
+            .access = .controllable,
+            .wire_scalar = f32,
+        },
+        .ki = FieldMetadata{
+            .access = .controllable,
+            .wire_scalar = f32,
+        },
+        .force_error = FieldMetadata{
+            .access = .runtime,
+            .wire_scalar = f32,
+        },
+        .thrusters = FieldMetadata{
+            .access = .runtime,
+            .wire_scalar = f32,
+        },
 
 
 };
@@ -149,6 +181,14 @@ fn quaternionFromRotationVector(rot: Vector3) Vector4 {
     const angle = math.length3f(rot);
     if (angle <= 1e-6) return bc.identity;
     return bc.forwardRotation(rot, angle) catch bc.identity;
+}
+
+fn slew3(current: Vector3, desired: Vector3, max_step: f64) Vector3 {
+    if (max_step <= 0) return current;
+    const delta = desired - current;
+    const len = math.length3f(delta);
+    if (len <= max_step or len <= 1e-6) return desired;
+    return current + delta / @as(Vector3, @splat(len / max_step));
 }
 
 /// Visual translation and the look quaternion. Image roll and pitch are applied once, in the tangent space.
@@ -202,19 +242,21 @@ fn poseCommand(control_ctx: *const ControlContext, sensor_ctx: *const Auv.Frame,
     };
 }
 
+const thruster_count = 8;
+
 const ControlUpdate = struct {
-    translation: Vector3,
-    attitude_error: Vector3,
+    wrench: Vector6,
+    thrusters: [thruster_count]f64,
+    thruster_len: u8,
 };
 
-fn controlUpdate(ctx: *MissionContext, control_ctx: *ControlContext, sensor_ctx: *Auv.Frame) ControlUpdate {
-    _ = ctx;
-    // Stage 1: translation error and one target quaternion.
+fn controlUpdate(control_ctx: *ControlContext, sensor_ctx: *Auv.Frame) ControlUpdate {
+    // Body translation from pose or vision. Orientation stays one quaternion.
     const current = bc.normalizedQuat(sensor_ctx.camera_pose.quat) catch bc.identity;
     const visual = visualCommand(control_ctx, sensor_ctx, current);
     const pose = poseCommand(control_ctx, sensor_ctx, current);
 
-    // Pose translation wins per axis. Orientation is one quaternion: pose, else visual, else the current attitude.
+    // Pose translation wins per axis. The merged quaternion is pose, else visual, else current.
     var translation: Vector3 = .{ 0, 0, 0 };
     inline for (0..DOF3) |i| {
         if (control_ctx.available_pose_axes[i]) {
@@ -231,7 +273,55 @@ fn controlUpdate(ctx: *MissionContext, control_ctx: *ControlContext, sensor_ctx:
     else
         current;
 
-    // Stage 2: tilt that quaternion, then take the attitude error once.
+    // Elapsed time for the derivative, the integral, and the tilt slew. The first frame has none.
+    const timestamp_ns = sensor_ctx.timestamp;
+    const dt: ?f64 = if (control_ctx.pose_prev_timestamp_ns) |previous| blk: {
+        const elapsed_ns = if (timestamp_ns >= previous) timestamp_ns - previous else 0;
+        control_ctx.pose_prev_timestamp_ns = timestamp_ns;
+        break :blk @as(f64, @floatFromInt(elapsed_ns)) * 1e-9;
+    } else blk: {
+        control_ctx.pose_prev_timestamp_ns = timestamp_ns;
+        break :blk null;
+    };
+
+    // Axes the active TAM rows can actually force and torque.
+    const tam_len: usize = @min(@as(usize, control_ctx.tam_len), control_ctx.tam.len);
+    const tam_rows = control_ctx.tam[0..tam_len];
+    const thrust_direction = bc.ThrustDirections.fromTamLinearForces(tam_rows) catch unreachable;
+    const moments = bc.ThrustDirections.fromTamMoments(tam_rows) catch unreachable;
+    const odom = control_ctx.odometry;
+
+    // Force PID on the body translation. The integral only accumulates error the thrusters can produce.
+    control_ctx.force_error = translation;
+    const translation_command: Vector3 = blk: {
+        const available = thrust_direction.alongThrust(translation);
+        var force_body: Vector3 = .{ 0, 0, 0 };
+        inline for (0..DOF3) |i| {
+            var rate: f64 = 0;
+            if (dt) |t| {
+                control_ctx.pose_sum_err[i] += available[i] * t;
+                rate = (translation[i] - control_ctx.pose_prev_err[i]) / t;
+            }
+            force_body[i] = odom.kp[i] * translation[i] + odom.ki[i] * control_ctx.pose_sum_err[i] + odom.kd[i] * rate;
+            control_ctx.pose_prev_err[i] = translation[i];
+        }
+        // coverForce reshapes that force and asks for a tilt when a component has no thruster.
+        const coverage = bc.coverForce(
+            thrust_direction,
+            moments,
+            force_body,
+            control_ctx.rotation_limit,
+            control_ctx.camera_forward,
+        );
+        var desired_tilt: Vector3 = .{ 0, 0, 0 };
+        if (coverage.tilt) |tilt| desired_tilt = tilt.axis * @as(Vector3, @splat(tilt.angle));
+        // Slew tilt_correction so the attitude loop does not see a step. No dt means hold.
+        const tilt_step = if (dt) |t| 0.8 * t else 0;
+        control_ctx.tilt_correction = slew3(control_ctx.tilt_correction, desired_tilt, tilt_step);
+        break :blk coverage.force;
+    };
+
+    // Multiply the slewed tilt onto the merged quaternion, then take the attitude error once.
     var target_q = bc.normalizedQuat(orientation) catch current;
     const tilt_len = math.length3f(control_ctx.tilt_correction);
     if (tilt_len > 1e-4) {
@@ -248,55 +338,125 @@ fn controlUpdate(ctx: *MissionContext, control_ctx: *ControlContext, sensor_ctx:
         if (!attitude_axis[i]) attitude_error[i] = 0;
     }
 
-    // Stage 3: TAM maps `translation` and `attitude_error` to thrusters.
-    // TODO: thrust coverage updates tilt_correction before the multiply above.
-    return .{ .translation = translation, .attitude_error = attitude_error };
+    // Drop Fx and Fy when the attitude error is past the rotation gate. Keep Fz.
+    var force = thrust_direction.alongThrust(translation_command);
+    if (math.length3f(attitude_error) > odom.rotation_gate) {
+        force[0] = 0;
+        force[1] = 0;
+    }
+
+    // Attitude PID. A failed attitude axis resets its integrator. The wrench is the gated force plus these torques.
+    var rotation: Vector3 = .{ 0, 0, 0 };
+    inline for (0..DOF3) |i| {
+        const lane = i + 3;
+        if (attitude_axis[i]) {
+            var rate: f64 = 0;
+            if (dt) |t| {
+                rate = (attitude_error[i] - control_ctx.pose_prev_err[lane]) / t;
+                control_ctx.pose_sum_err[lane] += attitude_error[i] * t;
+            }
+            control_ctx.pose_prev_err[lane] = attitude_error[i];
+            rotation[i] = odom.kp[lane] * attitude_error[i] + odom.ki[lane] * control_ctx.pose_sum_err[lane] + odom.kd[lane] * rate;
+        } else {
+            control_ctx.pose_sum_err[lane] = 0;
+            control_ctx.pose_prev_err[lane] = 0;
+        }
+    }
+    const wrench: Vector6 = .{
+        force[0], force[1], force[2],
+        rotation[0], rotation[1], rotation[2],
+    };
+    // Each active TAM row dots with the wrench, then saturates and scales.
+    var thrusters: [thruster_count]f64 = @splat(0);
+    _ = math.tamToThrusters(tam_rows, wrench, control_ctx.thrustor_saturate, 5.0, thrusters[0..tam_len]);
+    return .{
+        .wrench = wrench,
+        .thrusters = thrusters,
+        .thruster_len = @intCast(tam_len),
+    };
 }
 
-fn perceptionProcessing()void {
+fn perceptionProcessing(sensor_ctx: *SensorContext, perception_ctx: *PerceptionContext)void {
+
+    // Implement the transformation and computation of data 
+    // to have the sensors data and convert them to high level perception data
 
 }
+
+fn NetworkControl(devices: Devices, mission_ctx: *MissionContext,
+control_ctx: *ControlContext
+) void{
+    // Get the data from an endpoint and update the data of the context 
+}
+
+
+fn NetworkPublish(devices: Devices){
+    // Publish the data to an sending endpoint
+}
+
+
+fn ReceiveSensorFrames()
+
+
+pub const Devices = struct {
+
+    front_camera: Camera(V4L2Driver),
+    bottom_camera: Camera(V4L2Driver),
+
+    arduino: Endpoint(
+        SerialChannel,
+        RoboticsProtocol,
+        ActuatorCommand,
+        SensorData,
+        BinaryCodec,
+    ),
+
+    telemetry: Endpoint(
+        UdpChannel,
+        TelemetryProtocol,
+        TelemetryData,
+        ViewerCommand,
+        BinaryCodec,
+    ),
+};
+
+
+pub const DeviceOperation = union(enum) {
+    standard: std.Io.Operation,
+
+    spi_transfer: SpiTransfer,
+    i2c_transfer: I2cTransfer,
+
+    camera_acquire: CameraAcquire,
+    camera_release: CameraRelease,
+
+    gpio_read: GpioRead,
+    gpio_write: GpioWrite,
+
+    dma_transfer: DmaTransfer,
+};
 
 var controller_context : ControlContext = undefined;
 var sensor_context : Auv.Frame = undefined;
 var mission_context : MissionContext = undefined;
+
+
+
 pub fn init() void{
 //TODO initialize all the contexts
 }
 
-
-pub fn Runtime(comptime Platform: type) type{
-    return struct{
-        platform: Platform,
-
-
-        fn SuperLoop() void{
-            while(true){
-                try io.receiveControls(&context , &config);
-                try io.receiveSensorFrames(&context, &config);
-                try perceptionProcessing(&context)
-                try controlUpdate(*mission_context,controller_context, sensor_context);
-                try io.publish(&context, &config);
-
-    }
-
-
-        }
-
-    }
-}
 
 
 pub fn SuperLoop() void {
 
     while(true){
 
-        try io.receiveControls(&context , &config);
-        try io.receiveSensorFrames(&context, &config);
-        try perceptionProcessing(&context)
-        try controlUpdate(*mission_context,controller_context, sensor_context);
-
-        try io.publish(&context, &config);
+        try NetworkControl(&context , &config);
+        try receiveSensorFrames(&context, &config);
+        try perceptionProcessing(&context, );
+        try controlUpdate(controller_context, sensor_context);
+        try NetworkPublish(&context, &config);
 
     }
 
