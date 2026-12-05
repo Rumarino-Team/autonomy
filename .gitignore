@@ -7,7 +7,6 @@ demo
 frames
 build
 build-rtx
-auvs/stonefish_sim
 tmp
 tools/viewer/build/
 zig-pkg/

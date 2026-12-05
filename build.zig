@@ -5,22 +5,9 @@ pub fn build(b: *std.Build) !void {
 
     const optimize = b.standardOptimizeOption(.{});
 
-    const raylib_dep = b.dependency("raylib_zig", .{
-        .target = target,
-        .optimize = optimize,
-    });
-    const raylib = raylib_dep.module("raylib");
-    const raylib_artifact = raylib_dep.artifact("raylib");
-
     const cxx = b.option([]const u8, "cxx", "System C++ compiler") orelse "g++";
     const zed_prefix = b.option([]const u8, "zed-prefix", "ZED SDK install prefix") orelse "/usr/local/zed";
     const cuda_prefix = b.option([]const u8, "cuda-prefix", "CUDA install prefix") orelse "/usr/local/cuda";
-    const stdcxx_path = b.option(
-        []const u8,
-        "stdcxx-path",
-        "System libstdc++.so used by ZED C++ objects",
-    ) orelse "/usr/lib/x86_64-linux-gnu/libstdc++.so.6";
-
     const exe = b.addExecutable(.{
         .name = "src_3",
         .root_module = b.createModule(.{
@@ -32,8 +19,10 @@ pub fn build(b: *std.Build) !void {
     });
 
     const simulator = b.option(bool, "simulator", "Compile the native Zig/MuJoCo simulator") orelse false;
+    const peers = b.option(bool, "peers", "Compile UDP peer endpoints") orelse false;
     const build_options = b.addOptions();
     build_options.addOption(bool, "simulator", simulator);
+    build_options.addOption(bool, "peers", peers);
     exe.root_module.addOptions("build_options", build_options);
     var mujoco_build_step: ?*std.Build.Step = null;
     if (simulator) {
@@ -77,7 +66,8 @@ pub fn build(b: *std.Build) !void {
             .optimize = optimize,
         });
         mujoco_c.addIncludePath(headers);
-        exe.root_module.addImport("mujoco_c", mujoco_c.createModule());
+        const mujoco_module = mujoco_c.createModule();
+        exe.root_module.addImport("mujoco_c", mujoco_module);
         if (host_os == .windows) {
             const import_lib = b.path("vendor/mujoco/build/lib/libmujoco.dll.a");
             exe.root_module.addObjectFile(import_lib);
@@ -97,85 +87,36 @@ pub fn build(b: *std.Build) !void {
     exe.root_module.link_libc = true;
     exe.root_module.addIncludePath(b.path("include"));
     b.installArtifact(exe);
+    const raylib_dep = b.dependency("raylib_zig", .{
+        .target = target,
+        .optimize = optimize,
+    });
+    const raylib = raylib_dep.module("raylib");
+    const raylib_artifact = raylib_dep.artifact("raylib");
     if (simulator) {
         exe.root_module.addImport("raylib", raylib);
         exe.root_module.linkLibrary(raylib_artifact);
     }
-    const visualizer = b.createModule(.{
-        .root_source_file = b.path("src/Visualizer.zig"),
+    const viewer_options = b.addOptions();
+    viewer_options.addOption(bool, "simulator", false);
+    viewer_options.addOption(bool, "peers", true);
+    const viewer_mod = b.createModule(.{
+        .root_source_file = b.path("src/viewer.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
         .imports = &.{.{ .name = "raylib", .module = raylib }},
     });
-    visualizer.addOptions("build_options", build_options);
-    visualizer.addIncludePath(b.path("include"));
-    visualizer.linkLibrary(raylib_artifact);
-    const viewer_mod = b.createModule(.{
-        .root_source_file = b.path("tools/viewer/main.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-        .imports = &.{
-            .{ .name = "raylib", .module = raylib },
-            .{ .name = "Visualizer", .module = visualizer },
-        },
-    });
+    viewer_mod.addOptions("build_options", viewer_options);
     const viewer = b.addExecutable(.{
         .name = "viewer",
         .root_module = viewer_mod,
     });
     viewer.root_module.linkLibrary(raylib_artifact);
-
-    const viewer_zed = b.option(bool, "viewer-zed", "Enable ZED stream/SVO video in the Zig viewer") orelse false;
-    const viewer_gstreamer = b.option(bool, "viewer-gstreamer", "Enable standard RTP video in the viewer using GStreamer") orelse false;
-    if (viewer_zed and viewer_gstreamer) @panic("-Dviewer-zed and -Dviewer-gstreamer select different video backends");
-    if (viewer_zed) {
-        const compile_video = b.addSystemCommand(&.{
-            cxx,
-            "-c",
-            "-fPIC",
-            "-std=c++17",
-            "-Wall",
-            "-Wextra",
-            "-Werror",
-        });
-        compile_video.addArgs(&.{
-            "-isystem",
-            b.fmt("{s}/include", .{zed_prefix}),
-            "-isystem",
-            b.fmt("{s}/include", .{cuda_prefix}),
-            "-o",
-        });
-        const video_object = compile_video.addOutputFileArg("viewer_video.o");
-        compile_video.addFileArg(b.path("tools/viewer/video.cpp"));
-        viewer.root_module.addObjectFile(video_object);
-        viewer.root_module.addLibraryPath(.{ .cwd_relative = b.fmt("{s}/lib", .{zed_prefix}) });
-        viewer.root_module.addLibraryPath(.{ .cwd_relative = b.fmt("{s}/lib64", .{cuda_prefix}) });
-        viewer.root_module.linkSystemLibrary("sl_zed", .{});
-        viewer.root_module.linkSystemLibrary("cuda", .{});
-        viewer.root_module.linkSystemLibrary("cudart", .{});
-        viewer.root_module.linkSystemLibrary("gcc_s", .{ .use_pkg_config = .no });
-        viewer.root_module.addObjectFile(.{ .cwd_relative = stdcxx_path });
-    } else if (viewer_gstreamer) {
-        viewer.root_module.link_libcpp = true;
-        viewer.root_module.addCSourceFile(.{
-            .file = b.path("tools/viewer/video_gstreamer.cpp"),
-            .flags = &.{ "-std=c++17", "-Wall", "-Wextra", "-Werror" },
-        });
-        viewer.root_module.linkSystemLibrary("gstreamer-app-1.0", .{ .use_pkg_config = .force });
-        viewer.root_module.linkSystemLibrary("gstreamer-video-1.0", .{ .use_pkg_config = .force });
-    } else {
-        viewer.root_module.addCSourceFile(.{
-            .file = b.path("tools/viewer/video_stub.cpp"),
-            .flags = &.{ "-std=c++17", "-Wall", "-Wextra", "-Werror" },
-        });
-        viewer.root_module.linkSystemLibrary("stdc++", .{});
-    }
-
     const install_viewer = b.addInstallArtifact(viewer, .{});
-    const viewer_step = b.step("viewer", "Build the Zig telemetry viewer");
+    const viewer_step = b.step("viewer", "Build the laptop endpoint viewer");
     viewer_step.dependOn(&install_viewer.step);
+    const viewer_gstreamer = b.option(bool, "viewer-gstreamer", "Enable the GStreamer RTP relay test") orelse false;
     const run_step = b.step("run", "Run the app");
     const run_cmd = b.addRunArtifact(exe);
     run_step.dependOn(&run_cmd.step);
@@ -203,20 +144,6 @@ pub fn build(b: *std.Build) !void {
     const test_step = b.step("test", "Run tests");
     test_step.dependOn(&run_exe_tests.step);
 
-    const integration_os = b.graph.host.result.os.tag;
-    const integration = b.addSystemCommand(&.{
-        if (integration_os == .windows) "python" else "python3",
-    });
-    integration.addFileArg(b.path("tests/serial_integration.py"));
-    integration.addArtifactArg(exe);
-    if (integration_os == .linux) test_step.dependOn(&integration.step);
-
-    for ([_][]const u8{ "pending", "slow", "init_fail", "frame_fail" }, 0..) |name, mode| {
-        const fixture = b.addLibrary(.{ .name = b.fmt("control_sensor_{s}", .{name}), .linkage = .dynamic, .root_module = b.createModule(.{ .target = target, .optimize = optimize, .link_libc = true }) });
-        fixture.root_module.addCSourceFile(.{ .file = b.path("tests/control_sensor.c"), .flags = &.{b.fmt("-DTEST_MODE={d}", .{mode})} });
-        integration.addArtifactArg(fixture);
-    }
-
     const firmware_tests = b.addExecutable(.{
         .name = "firmware_test",
         .root_module = b.createModule(.{ .target = target, .optimize = optimize, .link_libc = true, .link_libcpp = true }),
@@ -225,10 +152,6 @@ pub fn build(b: *std.Build) !void {
     firmware_tests.root_module.addCSourceFile(.{ .file = b.path("tests/firmware_test.cpp"), .flags = &.{ "-std=c++17", "-Wall", "-Wextra", "-Werror" } });
     const run_firmware_tests = b.addRunArtifact(firmware_tests);
     test_step.dependOn(&run_firmware_tests.step);
-
-    const viewer_ui_tests = b.addTest(.{ .root_module = visualizer });
-    const run_viewer_ui_tests = b.addRunArtifact(viewer_ui_tests);
-    test_step.dependOn(&run_viewer_ui_tests.step);
 
     const map_tests = b.addExecutable(.{
         .name = "object_map_test",
@@ -287,35 +210,6 @@ pub fn build(b: *std.Build) !void {
         .flags = &.{"-fPIC"},
     });
     b.installArtifact(lib_auv_stationary_sim);
-    const test_paths = b.addOptions();
-    test_paths.addOptionPath("sensor", lib_auv_stationary_sim.getEmittedBin());
-    test_module.addOptions("test_paths", test_paths);
-    integration.addArtifactArg(lib_auv_stationary_sim);
-    integration.addArg(if (simulator) "simulated" else "hardware");
-    const fast_sensor = b.addLibrary(.{
-        .name = "auv_fast_sensor",
-        .linkage = .dynamic,
-        .root_module = b.createModule(.{ .target = target, .optimize = optimize, .link_libc = true }),
-    });
-    fast_sensor.root_module.addCSourceFile(.{ .file = b.path("auvs/stationary_sim/auv.c"), .flags = &.{ "-fPIC", "-DFRAME_INTERVAL_NS=0" } });
-    integration.addArtifactArg(fast_sensor);
-    test_paths.addOptionPath("fast_sensor", fast_sensor.getEmittedBin());
-
-    const complete_sensor = b.addLibrary(.{
-        .name = "control_sensor_complete",
-        .linkage = .dynamic,
-        .root_module = b.createModule(.{ .target = target, .optimize = optimize, .link_libc = true }),
-    });
-    complete_sensor.root_module.addCSourceFile(.{ .file = b.path("tests/control_sensor.c"), .flags = &.{"-DTEST_MODE=4"} });
-    integration.addArtifactArg(complete_sensor);
-
-    const deadline_sensor = b.addLibrary(.{
-        .name = "auv_deadline_sensor",
-        .linkage = .dynamic,
-        .root_module = b.createModule(.{ .target = target, .optimize = optimize, .link_libc = true }),
-    });
-    deadline_sensor.root_module.addCSourceFile(.{ .file = b.path("auvs/stationary_sim/auv.c"), .flags = &.{"-DFRAME_INTERVAL_NS=2000000000ULL"} });
-    integration.addArtifactArg(deadline_sensor);
 
     const zed = b.option(bool, "zed", "Build the ZED camera plugin (requires ZED SDK and CUDA)") orelse false;
     const zed_rtp = b.option(bool, "zed-rtp", "Enable standard RTP relay in the ZED plugin (SDK >= 5.4 and GStreamer)") orelse false;
@@ -367,52 +261,4 @@ pub fn build(b: *std.Build) !void {
         b.getInstallStep().dependOn(&install_lib_auv_proteus_hwd.step);
     }
 
-    const cmake_configure = b.addSystemCommand(&.{
-        "cmake",
-        "-B",
-        "build",
-        "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON",
-    });
-    if (@hasDecl(std.Build.Step, "addWatchInput")) {
-        try cmake_configure.step.addWatchInput(b.path("CMakeLists.txt"));
-    }
-
-    const cpu_count = std.Thread.getCpuCount() catch 1;
-    const cmake_build = b.addSystemCommand(&.{
-        "cmake",
-        "--build",
-        "build",
-        "--parallel",
-        b.fmt("{d}", .{cpu_count}),
-        "--target",
-    });
-    cmake_build.step.dependOn(&cmake_configure.step);
-
-    const stonefish = b.option(bool, "stonefish", "Build the Stonefish simulator plugin") orelse false;
-    if (stonefish) {
-        const cmake_target = "auv_stonefish_sim";
-        cmake_build.addArg(cmake_target);
-
-        if (@hasDecl(std.Build.Step, "addDirectoryWatchInput")) {
-            _ = try cmake_build.step.addDirectoryWatchInput(b.path("auvs/stonefish_sim"));
-        }
-
-        const cmake_dynlib_file = b.fmt("lib{s}{s}", .{ cmake_target, target.result.dynamicLibSuffix() });
-        const cmake_dynlib_path = b.path(b.fmt("build/{s}", .{cmake_dynlib_file}));
-
-        const install_stonefish_sim = b.addInstallFileWithDir(cmake_dynlib_path, .lib, cmake_dynlib_file);
-        install_stonefish_sim.step.dependOn(&cmake_build.step);
-
-        b.getInstallStep().dependOn(&install_stonefish_sim.step);
-
-        // Host + dlopen'd plugin can find libStonefish.so without LD_LIBRARY_PATH.
-        exe.root_module.addRPath(b.path("build/stonefish/lib"));
-        exe.root_module.addRPath(b.path("zig-out/lib"));
-        exe.root_module.addRPathSpecial("$ORIGIN/../lib");
-        exe.root_module.addRPathSpecial("$ORIGIN/../../build/stonefish/lib");
-        exe.step.dependOn(&install_stonefish_sim.step);
-        run_cmd.step.dependOn(&install_stonefish_sim.step);
-    }
-
-    cmake_build.step.dependOn(&cmake_configure.step);
 }

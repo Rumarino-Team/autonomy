@@ -62,26 +62,6 @@ pub fn mapInteraction(
     return mapped;
 }
 
-/// Per axis: position when `position_available`, otherwise visual, otherwise zero.
-/// A null visual vector means vision is unavailable on every axis.
-pub fn greedy6(
-    position: Vector6f,
-    visual: ?Vector6f,
-    position_available: [interaction_output_len]bool,
-) Vector6f {
-    var out: Vector6f = undefined;
-    inline for (0..interaction_output_len) |i| {
-        if (position_available[i]) {
-            out[i] = position[i];
-        } else if (visual) |vis| {
-            out[i] = vis[i];
-        } else {
-            out[i] = 0;
-        }
-    }
-    return out;
-}
-
 pub inline fn length3f(v: Vector3f) f64 {
     return @sqrt(dot3f(v, v));
 }
@@ -150,30 +130,6 @@ pub inline fn quaternionToEuler(q: Quaternionf) Vector3f {
     return .{ roll, pitch, yaw };
 }
 
-/// Inverse of `quaternionToEuler`: roll about X, pitch about Y, yaw about Z.
-pub fn eulerToQuaternion(euler: Vector3f) Quaternionf {
-    const roll, const pitch, const yaw = euler;
-    const half_roll = roll * 0.5;
-    const half_pitch = pitch * 0.5;
-    const half_yaw = yaw * 0.5;
-    const cr = @cos(half_roll);
-    const sr = @sin(half_roll);
-    const cp = @cos(half_pitch);
-    const sp = @sin(half_pitch);
-    const cy = @cos(half_yaw);
-    const sy = @sin(half_yaw);
-    return .{
-        sr * cp * cy - cr * sp * sy,
-        cr * sp * cy + sr * cp * sy,
-        cr * cp * sy - sr * sp * cy,
-        cr * cp * cy + sr * sp * sy,
-    };
-}
-
-pub inline fn wrapAngle(angle: f64) f64 {
-    return @mod(angle + std.math.pi, 2.0 * std.math.pi) - std.math.pi;
-}
-
 pub fn withinDeadband(err: f64, deadband: f64) f64 {
     if (@abs(err) <= deadband) return 0;
     return err;
@@ -203,38 +159,6 @@ pub fn boxMetrics(
     return .{ .cx = cx, .cy = cy, .height = height };
 }
 
-pub fn rotationBetween(forward: Vector3f, dir: Vector3f) Quaternionf {
-    const dot = dot3f(forward, dir);
-
-    if (dot < -1.0 + 1e-6) {
-        // Opposite vectors: choose an arbitrary perpendicular axis.
-        const axis = if (@abs(forward[0]) < @abs(forward[1]))
-            normalize3f(cross3f(forward, .{ 1, 0, 0 }))
-        else
-            normalize3f(cross3f(forward, .{ 0, 1, 0 }));
-
-        // 180 degree rotation: sin(pi/2) = 1, cos(pi/2) = 0.
-        return .{ axis[0], axis[1], axis[2], 0.0 };
-    }
-
-    const q: Quaternionf = .{
-        cross3f(forward, dir)[0],
-        cross3f(forward, dir)[1],
-        cross3f(forward, dir)[2],
-        1.0 + dot,
-    };
-
-    return normalize4f(q);
-}
-
-pub inline fn poseTo6f(pose: Pose) Vector6f {
-    const x, const y, const z = pose.pos;
-    const rot = normalize4f(pose.quat);
-    const roll, const pitch, const yaw = quaternionToEuler(rot);
-
-    return .{ x, y, z, roll, pitch, yaw };
-}
-
 pub fn tamMul(tam: []const Vector6f, v: Vector6f, out: []f64) []f64 {
     const result = out[0..tam.len];
 
@@ -245,10 +169,10 @@ pub fn tamMul(tam: []const Vector6f, v: Vector6f, out: []f64) []f64 {
     return result;
 }
 
-/// Max thrusters in TAM buffers; must match `MissionConfig.thruster_count`.
+/// Max thrusters in a TAM buffer. Active rows are the robot's `tam_len`.
 pub const max_thrusters = 8;
 /// Linear map from 6-DOF command to per-thruster values: t_i = dot(tam[i], input).
-/// Clamps to ±`thrustor_saturate`, then divides by 5 (backend scale in MissionContext).
+/// Clamps to ±`thrustor_saturate`, then divides by `output_scale`.
 /// `out` must be at least `tam.len` elements; returns `out[0..tam.len]`.
 /// Mixed thruster commands; narrow to f32 only at the hardware / telemetry boundary.
 pub fn tamToThrusters(
@@ -268,52 +192,3 @@ pub fn tamToThrusters(
     return thruster_values;
 }
 
-/// Maps a 6-DOF PID wrench into the 6-DOF command vector expected by `math.tamMul`.
-///
-/// Pose `orientation` (unit quaternion `rot`) rotates body vectors into world:
-///   f_world = R(rot) · f_body     (3×1 = 3×3 · 3×1)
-///
-/// PID linear output `wrench[0..3]` is treated as force in **world** axes (from
-/// world-frame position error). Thruster mixing uses **body** X/Y after policy:
-///   f_body = R(rot)⁻¹ · f_world = R(conjugate(rot)) · f_world
-///
-/// Angular part of `wrench` is not re-rotated here; roll gets a sign fix for TAM.
-/// `yaw_error` is err[5] (heading error); if |yaw_error| > gate, body X/Y force is
-/// zeroed so the vehicle turns before surging.
-///
-/// Returns TAM input: [Fx_body, Fy_body, Fz, Mx, My, Mz].
-pub fn wrenchToThrusterInput(
-    wrench: Vector6f,
-    orientation: Quaternionf,
-    yaw_error: f64,
-    close_enough_yaw_gate: f64,
-) Vector6f {
-    const rot = normalize4f(orientation);
-    const world_force: Vector3f = .{ wrench[0], wrench[1], wrench[2] };
-    const rotated = quaternionRotate(quaternionConjugate(rot), world_force);
-    var body_force = rotated;
-    if (@abs(yaw_error) > close_enough_yaw_gate) {
-        body_force[0] = 0.0;
-        body_force[1] = 0.0;
-    }
-    return .{
-        body_force[0],
-        body_force[1],
-        body_force[2],
-        -wrench[3],
-        wrench[4],
-        wrench[5],
-    };
-}
-
-pub fn debug3f(comptime s: []const u8, v: Vector3f) void {
-    std.log.debug(s ++ " {{ {d:5.2} {d:5.2} {d:5.2} }}", .{
-        v[0], v[1], v[2],
-    });
-}
-
-pub fn debug6f(comptime s: []const u8, v: Vector6f) void {
-    std.log.debug(s ++ " {{ {d:5.2} {d:5.2} {d:5.2} {d:5.2} {d:5.2} {d:5.2} }}", .{
-        v[0], v[1], v[2], v[3], v[4], v[5],
-    });
-}
