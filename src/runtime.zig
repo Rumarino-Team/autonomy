@@ -3,24 +3,12 @@ const Auv = @import("Auv.zig");
 const math = @import("math.zig");
 const std = @import("std");
 const bc = @import("BodyControl.zig");
-const Scalar = @import("build_options").Scalar;
+const IO = @import("IoInterface.zig");
 
-pub const Access = enum {
-    controllable,
-    runtime,
-    private,
-};
-
-pub const FieldMetadata = struct {
-    access: Access,
-
-    publish: bool = true,
-};
-
-pub const Vector3 = @Vector(3,Scalar); // Position and Rotation
-pub const Vector2 = @Vector(2, Scalar);// 2d Image Points
-pub const Vector4 = @Vector(4, Scalar);// Quaternions
-pub const Vector6 = @Vector(6, Scalar);// Odometry Pose
+pub const Vector3 = math.Vector3f; // Position and rotation
+pub const Vector2 = math.Vector2f; // 2d image points
+pub const Vector4 = math.Quaternionf; // Quaternions
+pub const Vector6 = math.Vector6f; // Odometry pose
 
 
 
@@ -28,40 +16,35 @@ pub const Vector6 = @Vector(6, Scalar);// Odometry Pose
 
 
 
-pub const Point2u = extern struct {
-    x: u32,
-    y: u32,
-};
-
-
-const Object2d = struct{
-    top_left: Point2u,
-    bottom_right : Point2u,
-    id: u32,
-    cls: u8
-};
-
-const IMUFrame = struct{
+const IMUFrame = struct {
     accel: Vector3,
     gyro: Vector3,
     imu_quat: Vector4,
 };
 
-const CameraFrame = struct{
+const CameraFrame = struct {
     buff: []u8,
 };
 
-const SensorContext = struct{
-    imu_frame :IMUFrame,
-    camara_frame: CamaraFrame,
+const SensorContext = struct {
+    imu_frame: IMUFrame,
+    camera_frame: CameraFrame,
+    pub const io = .{
+        .imu_frame = IO.Access.runtime,
+    };
 };
 
-
-const PerceptionContext: struct {
-    persistent_objects_array: [Auv.Frame.max_objects]Auv.Object,  
+const PerceptionContext = struct {
+    persistent_objects_array: [Auv.Frame.max_objects]Auv.Object,
     seen_objects_len: u8, // TODO: Can we replace this with a slice?
-    persistent_2d_objects_array:[Auv.Frame.max_objects]Auv.Object2d,
+    persistent_2d_objects_array: [Auv.Frame.max_objects]Auv.Object2d,
     seen_objects2d_len: u8,
+    pub const io = .{
+        .persistent_objects_array = IO.Access.runtime,
+        .seen_objects_len = IO.Access.runtime,
+        .persistent_2d_objects_array = IO.Access.runtime,
+        .seen_objects2d_len = IO.Access.runtime,
+    };
 };
 
 pub const OdometryPid = struct {
@@ -73,6 +56,7 @@ pub const OdometryPid = struct {
 
 const DOF6 = 6;
 const DOF3  = 3;
+
 const ControlContext = struct{
     target_position: Vector3,
     target_orientation: Vector4,
@@ -99,19 +83,13 @@ const ControlContext = struct{
     seen_objects2d: [Auv.Frame.max_objects]Auv.Object2d,
     seen_objects2d_len: u8,
     desired_2d_position: Vector2,
-    desired_2d_object_height: Scalar,
+    desired_2d_object_height: f64,
     rotation_limit: Vector3,
     camera_forward: Vector3,
 
     tam: [8]Vector6,
     tam_len: u8,
-    odometry: struct{
-    rotation_gate: f64,
-    kp: Vector6,
-    ki: Vector6,
-    kd: Vector6,
-
-    },
+    odometry: OdometryPid,
 
 
 
@@ -121,48 +99,41 @@ const ControlContext = struct{
     ibvs_interaction: [DOF6][DOF3]f64,
     goal_dist_threshold: f64,
     thrustor_saturate: f64,
+    thrusters: [8]f64,
 
-
-      pub const io = .{
-        .target_position = FieldMetadata{
-            .access = .controllable,
-            .wire_scalar = f32,
-        },
-        .kp = FieldMetadata{
-            .access = .controllable,
-            .wire_scalar = f32,
-        },
-        .ki = FieldMetadata{
-            .access = .controllable,
-            .wire_scalar = f32,
-        },
-        .force_error = FieldMetadata{
-            .access = .runtime,
-            .wire_scalar = f32,
-        },
-        .thrusters = FieldMetadata{
-            .access = .runtime,
-            .wire_scalar = f32,
-        },
-
-
+    pub const io = .{
+        .target_position = IO.Access.controllable,
+        .target_orientation = IO.Access.controllable,
+        .desired_2d_position = IO.Access.controllable,
+        .desired_2d_object_height = IO.Access.controllable,
+        .available_pose_axes = IO.Access.controllable,
+        .odometry = IO.Access.controllable,
+        .force_error = IO.Access.runtime,
+        .thrusters = IO.Access.runtime,
+    };
 };
+
 const Goal = struct {
     position: Vector3,
-    look_at: Vector3
+    look_at: Vector3,
 };
-pub const MissionId = enum(u8){ 
+
+pub const MissionId = enum(u8) {
     prequalify_coco,
     prequalify_robosub,
     teleop,
     mission_control,
-    thruster_control
-    };
+    thruster_control,
+};
+
 const MissionContext = struct {
     step: []const u8,
     goal_queue_buf: [100]Goal = @splat(std.mem.zeroes(Goal)),
     queue: std.Deque(Goal) = undefined,
-    mission_id : MissionId,
+    mission_id: MissionId,
+    pub const io = .{
+        .mission_id = IO.Access.controllable,
+    };
 };
 
 
@@ -250,7 +221,7 @@ const ControlUpdate = struct {
     thruster_len: u8,
 };
 
-fn controlUpdate(control_ctx: *ControlContext, sensor_ctx: *Auv.Frame) ControlUpdate {
+pub fn controlUpdate(control_ctx: *ControlContext, sensor_ctx: *Auv.Frame) ControlUpdate {
     // Body translation from pose or vision. Orientation stays one quaternion.
     const current = bc.normalizedQuat(sensor_ctx.camera_pose.quat) catch bc.identity;
     const visual = visualCommand(control_ctx, sensor_ctx, current);
@@ -369,12 +340,15 @@ fn controlUpdate(control_ctx: *ControlContext, sensor_ctx: *Auv.Frame) ControlUp
     // Each active TAM row dots with the wrench, then saturates and scales.
     var thrusters: [thruster_count]f64 = @splat(0);
     _ = math.tamToThrusters(tam_rows, wrench, control_ctx.thrustor_saturate, 5.0, thrusters[0..tam_len]);
+    control_ctx.thrusters = thrusters;
     return .{
         .wrench = wrench,
         .thrusters = thrusters,
         .thruster_len = @intCast(tam_len),
     };
 }
+
+
 
 fn perceptionProcessing(sensor_ctx: *SensorContext, perception_ctx: *PerceptionContext)void {
 
@@ -460,4 +434,16 @@ pub fn SuperLoop() void {
 
     }
 
+}
+
+
+comptime {
+    _ = IO.Schema(.{ .Data = SensorContext, .selection = .runtime }, .tx);
+    _ = IO.Schema(.{ .Data = SensorContext, .selection = .runtime }, .rx);
+    _ = IO.Schema(.{ .Data = PerceptionContext, .selection = .runtime }, .tx);
+    _ = IO.Schema(.{ .Data = PerceptionContext, .selection = .runtime }, .rx);
+    _ = IO.Schema(.{ .Data = ControlContext, .selection = .published }, .tx);
+    _ = IO.Schema(.{ .Data = ControlContext, .selection = .controllable }, .rx);
+    _ = IO.Schema(.{ .Data = MissionContext, .selection = .controllable }, .tx);
+    _ = IO.Schema(.{ .Data = MissionContext, .selection = .controllable }, .rx);
 }
