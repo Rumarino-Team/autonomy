@@ -114,6 +114,12 @@ pub const ControlContext = struct {
     /// Written by a peer. Copied onto `thrusters` while the mission is `thruster_control`.
     commanded_thrusters: [8]f64,
     thrusters: [8]f64,
+    /// Copied from the sensor frame each publish so a peer can draw the vehicle.
+    camera_pose: math.Pose,
+    position_ok: Auv.AxisOk,
+    attitude_ok: Auv.AxisOk,
+    depth: f64,
+    depth_ok: bool,
 
     pub const io = .{
         .target_position = IO.Access.controllable,
@@ -125,7 +131,13 @@ pub const ControlContext = struct {
         .odometry = IO.Access.controllable,
         .commanded_thrusters = IO.Access.controllable,
         .force_error = IO.Access.runtime,
+        .tam_len = IO.Access.runtime,
         .thrusters = IO.Access.runtime,
+        .camera_pose = IO.Access.runtime,
+        .position_ok = IO.Access.runtime,
+        .attitude_ok = IO.Access.runtime,
+        .depth = IO.Access.runtime,
+        .depth_ok = IO.Access.runtime,
     };
 };
 
@@ -163,15 +175,27 @@ pub const MissionRequest = struct {
     pending: bool,
 };
 
+pub const step_text_len = 64;
+pub const goal_snapshot_len = 100;
+
 pub const MissionContext = struct {
     step: []const u8,
-    goal_queue_buf: [100]Goal = @splat(std.mem.zeroes(Goal)),
+    goal_queue_buf: [goal_snapshot_len]Goal = @splat(std.mem.zeroes(Goal)),
     queue: std.Deque(Goal) = undefined,
     mission_id: MissionId,
     request: MissionRequest,
+    /// Published copy of `step` and `queue`. The deque stays the mission's queue.
+    step_text: [step_text_len]u8 = @splat(0),
+    step_len: u8 = 0,
+    goals: [goal_snapshot_len]Goal = @splat(std.mem.zeroes(Goal)),
+    goals_len: u8 = 0,
     pub const io = .{
         .mission_id = IO.Access.controllable,
         .request = IO.Access.controllable,
+        .step_text = IO.Access.runtime,
+        .step_len = IO.Access.runtime,
+        .goals = IO.Access.runtime,
+        .goals_len = IO.Access.runtime,
     };
 };
 
@@ -426,9 +450,24 @@ pub const PublishedControl = struct {
     force_error: Vector3,
     desired_2d_position: Vector2,
     desired_2d_object_height: f64,
+    tam_len: u8,
     odometry: OdometryPid,
     commanded_thrusters: [8]f64,
     thrusters: [8]f64,
+    camera_pose: math.Pose,
+    position_ok: Auv.AxisOk,
+    attitude_ok: Auv.AxisOk,
+    depth: f64,
+    depth_ok: bool,
+};
+
+pub const PublishedMission = struct {
+    mission_id: MissionId,
+    request: MissionRequest,
+    step_text: [step_text_len]u8,
+    step_len: u8,
+    goals: [goal_snapshot_len]Goal,
+    goals_len: u8,
 };
 pub const PeerControlEndpoint = IO.Endpoint(IO.AnyChannel, Protocol,
     .{ .Data = ControlContext, .selection = .controllable },
@@ -443,12 +482,18 @@ pub const PeerPorts = struct {
     pub const viewer_perception: u16 = 7113;
 };
 
-const mission_schema = IO.Schema(.{ .Data = MissionContext, .selection = .controllable }, .tx);
-pub const mission_packet_capacity = packetCapacity(mission_schema, mission_schema);
+const mission_tx = IO.Schema(.{ .Data = MissionContext, .selection = .published }, .tx);
+const mission_rx = IO.Schema(.{ .Data = MissionContext, .selection = .controllable }, .rx);
+pub const mission_packet_capacity = packetCapacity(mission_tx, mission_rx);
 pub const MissionChannel = IO.LocalChannel(mission_packet_capacity);
+/// Vehicle side. Publishes the mission picture and receives operator commands.
 pub const MissionEndpoint = IO.Endpoint(IO.AnyChannel, Protocol,
-    .{ .Data = MissionContext, .selection = .controllable },
+    .{ .Data = MissionContext, .selection = .published },
     .{ .Data = MissionContext, .selection = .controllable });
+/// Laptop side. Sends commands and receives the published mission picture.
+pub const PeerMissionEndpoint = IO.Endpoint(IO.AnyChannel, Protocol,
+    .{ .Data = MissionContext, .selection = .controllable },
+    .{ .Data = PublishedMission });
 
 const perception_schema = IO.Schema(.{ .Data = PerceptionContext, .selection = .runtime }, .tx);
 pub const perception_packet_capacity = packetCapacity(perception_schema, perception_schema);
@@ -555,8 +600,29 @@ fn publish(endpoint: anytype, io: std.Io, source: anytype) !void {
     };
 }
 
+fn publishPicture(state: *State) void {
+    const frame = &state.frame;
+    const control_ctx = &state.context.control;
+    control_ctx.camera_pose = frame.camera_pose;
+    control_ctx.position_ok = frame.position_ok;
+    control_ctx.attitude_ok = frame.attitude_ok;
+    control_ctx.depth = frame.pressure_depth;
+    control_ctx.depth_ok = frame.pressure_depth_ok;
+
+    const mission = &state.context.mission;
+    const step_len = @min(mission.step.len, mission.step_text.len);
+    @memset(mission.step_text[step_len..], 0);
+    @memcpy(mission.step_text[0..step_len], mission.step[0..step_len]);
+    mission.step_len = @intCast(step_len);
+    const goal_count = @min(mission.queue.len, mission.goals.len);
+    mission.goals_len = @intCast(goal_count);
+    for (0..goal_count) |index| mission.goals[index] = mission.queue.at(index);
+}
+
 fn networkPublish(state: *State) !void {
+    publishPicture(state);
     if (state.devices.control) |endpoint| try publish(endpoint, state.io, &state.context.control);
+    if (state.devices.mission) |endpoint| try publish(endpoint, state.io, &state.context.mission);
     if (state.devices.perception) |endpoint| try publish(endpoint, state.io, &state.context.perception);
     if (state.devices.present) |present| {
         if (state.devices.present_ctx) |ctx| try present(state, ctx);
@@ -633,7 +699,7 @@ test "local channel commits teleop and publishes thrust" {
     var mission_robot_channel: MissionChannel = .{ .tx = &mission_to_peer, .rx = &mission_to_robot };
     var mission_peer_channel: MissionChannel = .{ .tx = &mission_to_robot, .rx = &mission_to_peer };
     var mission_robot = MissionEndpoint.init(IO.AnyChannel.init(&mission_robot_channel));
-    var mission_peer = MissionEndpoint.init(IO.AnyChannel.init(&mission_peer_channel));
+    var mission_peer = PeerMissionEndpoint.init(IO.AnyChannel.init(&mission_peer_channel));
 
     var state = init(std.testing.io);
     state.devices.control = &robot;
@@ -697,6 +763,6 @@ comptime {
     _ = IO.Schema(.{ .Data = PerceptionContext, .selection = .runtime }, .rx);
     _ = IO.Schema(.{ .Data = ControlContext, .selection = .published }, .tx);
     _ = IO.Schema(.{ .Data = ControlContext, .selection = .controllable }, .rx);
-    _ = IO.Schema(.{ .Data = MissionContext, .selection = .controllable }, .tx);
+    _ = IO.Schema(.{ .Data = MissionContext, .selection = .published }, .tx);
     _ = IO.Schema(.{ .Data = MissionContext, .selection = .controllable }, .rx);
 }

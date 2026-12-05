@@ -88,7 +88,7 @@ const Embedded = struct {
 
     fn open(allocator: std.mem.Allocator, session: anytype) !Embedded {
         var embedded: Embedded = .{
-            .viewer = try Visualizer.init(),
+            .viewer = try Visualizer.init(true),
             .cache = undefined,
             .draw = .{ .cache = undefined, .bodies = &.{} },
         };
@@ -106,9 +106,47 @@ const Embedded = struct {
         const self: *Embedded = @ptrCast(@alignCast(ctx));
         if (Visualizer.shouldClose()) return error.WindowClosed;
         if (state.devices.simulator) |session| self.draw.bodies = session.bodyStates();
-        self.viewer.tick(state.frame.camera_pose, .{ .ctx = &self.draw, .draw = MeshCache.drawEmbedded });
+        var goals: [runtime.goal_snapshot_len]runtime.Goal = undefined;
+        const queue = &state.context.mission.queue;
+        const goal_count = @min(queue.len, goals.len);
+        for (0..goal_count) |index| goals[index] = queue.at(index);
+        const control = &state.context.control;
+        const perception = &state.context.perception;
+        const thrusters: usize = @min(control.tam_len, control.thrusters.len);
+        const objects: usize = @min(perception.seen_objects_len, perception.persistent_objects_array.len);
+        const boxes: usize = @min(perception.seen_objects2d_len, perception.persistent_2d_objects_array.len);
+        const command = try self.viewer.tick(.{
+            .live = true,
+            .pose = state.frame.camera_pose,
+            .position_ok = state.frame.position_ok,
+            .attitude_ok = state.frame.attitude_ok,
+            .depth = state.frame.pressure_depth,
+            .depth_ok = state.frame.pressure_depth_ok,
+            .step = state.context.mission.step,
+            .force_error = control.force_error,
+            .target_orientation = control.target_orientation,
+            .thrusters = control.thrusters[0..thrusters],
+            .commanded_thrusters = control.commanded_thrusters[0..thrusters],
+            .tam_len = control.tam_len,
+            .goals = goals[0..goal_count],
+            .objects = perception.persistent_objects_array[0..objects],
+            .boxes = perception.persistent_2d_objects_array[0..boxes],
+            .mission_id = state.context.mission.mission_id,
+            .odometry = control.odometry,
+        }, .{ .ctx = &self.draw, .draw = MeshCache.drawEmbedded });
+        applyCommand(state, command);
     }
 };
+
+fn applyCommand(state: *runtime.State, command: @import("Visualizer.zig").Command) void {
+    if (command.mission_id) |id| state.context.mission.mission_id = id;
+    if (command.request) |request| state.context.mission.request = request;
+    if (command.clear_translation) state.context.control.translation = null;
+    if (command.translation) |value| state.context.control.translation = value;
+    if (command.orientation) |value| state.context.control.target_orientation = value;
+    if (command.odometry) |value| state.context.control.odometry = value;
+    if (command.commanded_thrusters) |value| state.context.control.commanded_thrusters = value;
+}
 
 const UdpPeers = struct {
     control: IO.UdpChannel,
