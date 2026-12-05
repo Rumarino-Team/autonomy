@@ -1,5 +1,6 @@
 const std = @import("std");
-const MissionConfig = @import("MissionConfig.zig");
+const IO = @import("IoInterface.zig");
+const drivers = @import("LinuxDrivers.zig");
 const runtime = @import("runtime.zig");
 const missions = @import("runtime_missions.zig");
 
@@ -19,18 +20,27 @@ fn run(init: std.process.Init) !void {
     const allocator = init.arena.allocator();
     const args = try init.minimal.args.toSlice(allocator);
     var headless = false;
-    for (args[1..]) |arg| {
+    var peer_ip: ?[]const u8 = null;
+    var index: usize = 1;
+    while (index < args.len) : (index += 1) {
+        const arg = args[index];
         if (std.mem.eql(u8, arg, "--headless")) {
             headless = true;
+        } else if (std.mem.eql(u8, arg, "--peer")) {
+            index += 1;
+            if (index >= args.len) return error.MissingPeerAddress;
+            peer_ip = args[index];
         } else {
             std.log.err("unknown argument: {s}", .{arg});
             return error.UnknownArgument;
         }
     }
 
-    const config = MissionConfig.compiledProfile(.mujoco_sim);
+    var state = runtime.init(init.io);
+    missions.apply(&state, .hydrus);
+
     var session: SimSession = undefined;
-    try session.init(allocator, init.io, config, config.tam_len, !headless);
+    try session.init(allocator, init.io, "hydrus", "robosub_course", state.context.control.tam_len, !headless);
     defer session.deinit();
 
     var view: ?Embedded = null;
@@ -42,8 +52,21 @@ fn run(init: std.process.Init) !void {
     }
     defer if (view) |*embedded| embedded.close();
 
-    var state = runtime.init(init.io);
-    applyPreset(&state, config);
+    var channels: ?UdpPeers = null;
+    if (peer_ip) |ip| channels = try UdpPeers.open(init.io, ip);
+    defer if (channels) |*open| open.close(init.io);
+    var control_endpoint: runtime.ControlEndpoint = undefined;
+    var mission_endpoint: runtime.MissionEndpoint = undefined;
+    var perception_endpoint: runtime.PerceptionEndpoint = undefined;
+    if (channels) |*open| {
+        control_endpoint = runtime.ControlEndpoint.init(IO.AnyChannel.init(&open.control));
+        mission_endpoint = runtime.MissionEndpoint.init(IO.AnyChannel.init(&open.mission));
+        perception_endpoint = runtime.PerceptionEndpoint.init(IO.AnyChannel.init(&open.perception));
+        state.devices.control = &control_endpoint;
+        state.devices.mission = &mission_endpoint;
+        state.devices.perception = &perception_endpoint;
+    }
+
     state.devices.simulator = &session;
     if (view) |*embedded| {
         embedded.draw.cache = &embedded.cache;
@@ -51,10 +74,7 @@ fn run(init: std.process.Init) !void {
         state.devices.present_ctx = embedded;
     }
 
-    std.log.info("runtime robosub: {s} in {s}", .{
-        try config.sim_robot.slice(),
-        try config.sim_scene.slice(),
-    });
+    std.log.info("runtime robosub: hydrus in robosub_course", .{});
     try missions.robosubMission(&state);
 }
 
@@ -90,29 +110,34 @@ const Embedded = struct {
     }
 };
 
-fn applyPreset(state: *runtime.State, config: *const MissionConfig.MissionConfig) void {
-    const control = &state.context.control;
-    control.camera_forward = config.camera_forward;
-    control.rotation_limit = config.rotation_limit;
-    control.tam = config.tam;
-    control.tam_len = config.tam_len;
-    control.odometry = .{
-        .rotation_gate = config.odometry.rotation_gate,
-        .kp = config.odometry.kp,
-        .ki = config.odometry.ki,
-        .kd = config.odometry.kd,
-    };
-    control.ibvs_center_deadband = config.ibvs.center_deadband;
-    control.ibvs_target_height = config.ibvs.target_height;
-    control.desired_2d_object_height = config.ibvs.target_height;
-    control.ibvs_interaction_cols = config.ibvs.interaction_cols;
-    for (&control.ibvs_interaction, config.ibvs.interaction) |*dst, row| {
-        dst.* = .{ row[0], row[1], row[2] };
+const UdpPeers = struct {
+    control: IO.UdpChannel,
+    mission: IO.UdpChannel,
+    perception: IO.UdpChannel,
+
+    fn open(io: std.Io, peer: []const u8) !UdpPeers {
+        return .{
+            .control = try drivers.udpOpen(io, unspecified(runtime.PeerPorts.control), try address(peer, runtime.PeerPorts.viewer_control)),
+            .mission = try drivers.udpOpen(io, unspecified(runtime.PeerPorts.mission), try address(peer, runtime.PeerPorts.viewer_mission)),
+            .perception = try drivers.udpOpen(io, unspecified(runtime.PeerPorts.perception), try address(peer, runtime.PeerPorts.viewer_perception)),
+        };
     }
-    control.goal_dist_threshold = config.goal_dist_threshold;
-    control.thrustor_saturate = config.thrustor_saturate;
-    control.target_orientation = .{ 0, 0, 0, 1 };
-    state.context.mission.mission_id = .prequalify_robosub;
+
+    fn close(self: *UdpPeers, io: std.Io) void {
+        self.control.socket.close(io);
+        self.mission.socket.close(io);
+        self.perception.socket.close(io);
+    }
+};
+
+fn unspecified(port: u16) std.Io.net.IpAddress {
+    return .{ .ip4 = .unspecified(port) };
+}
+
+fn address(host: []const u8, port: u16) !std.Io.net.IpAddress {
+    var buffer: [128]u8 = undefined;
+    const text = std.fmt.bufPrint(&buffer, "{s}:{d}", .{ host, port }) catch return error.InvalidPeerAddress;
+    return std.Io.net.IpAddress.parseLiteral(text) catch error.InvalidPeerAddress;
 }
 
 test {

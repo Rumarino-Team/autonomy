@@ -4,6 +4,174 @@ const bc = @import("BodyControl.zig");
 const Auv = @import("Auv.zig");
 const runtime = @import("runtime.zig");
 
+pub const RobotId = enum { hydrus, proteus };
+
+const hydrus_tam = [_]math.Vector6f{
+    .{ -2.4142, 1.0, 0.0, 0.0, 0.0, 1.0 },
+    .{ 2.4142, 1.0, 0.0, 0.0, 0.0, -1.0 },
+    .{ -2.4142, -1.0, 0.0, 0.0, 0.0, -1.0 },
+    .{ 2.4142, -1.0, 0.0, 0.0, 0.0, 1.0 },
+    .{ 0.0, 0.0, -1.0, -1.0, 1.0, 0.0 },
+    .{ 0.0, 0.0, -1.0, -1.0, -1.0, 0.0 },
+    .{ 0.0, 0.0, -1.0, 1.0, 1.0, 0.0 },
+    .{ 0.0, 0.0, -1.0, 1.0, -1.0, 0.0 },
+};
+
+const proteus_tam = [_]math.Vector6f{
+    .{ 0.0, 1.0, 0.0, 0.0, 0.0, 1.0 },
+    .{ 0.0, 1.0, 0.0, 0.0, 0.0, -1.0 },
+    .{ 0.0, 0.0, -1.0, 1.0, 1.0, 0.0 },
+    .{ 0.0, 0.0, -1.0, 1.0, -1.0, 0.0 },
+    .{ 0.0, 0.0, -1.0, -1.0, 1.0, 0.0 },
+    .{ 0.0, 0.0, -1.0, -1.0, -1.0, 0.0 },
+};
+
+const hydrus_odometry = runtime.OdometryPid{
+    .rotation_gate = 0.292699081688714,
+    .kp = .{ 1.0, 0.7, 1.1, 3.0, 6.0, 8.0 },
+    .ki = .{ 0.0, 0.0, 0.4, 1.0, 1.0, 0.0 },
+    .kd = .{ 0.3, 0.3, 0.35, 3.3, 6.2, 8.0 },
+};
+
+const proteus_odometry = runtime.OdometryPid{
+    .rotation_gate = 0.392699081688714,
+    .kp = .{ 1.0, 1.0, 2.2, 2.4, 2.4, 2.0 },
+    .ki = .{ 0.0, 0.0, 0.05, 0.05, 0.05, 0.0 },
+    .kd = .{ 0.1, 0.1, 0.4, 0.2, 0.2, 2.0 },
+};
+
+const hydrus_interaction = [6][3]f64{
+    .{ 0, 0, 0 },
+    .{ 0, 0, 4 },
+    .{ 0, -1, 0 },
+    .{ -1, 0, 0 },
+    .{ 0, 0, 0 },
+    .{ 0, 0, 0 },
+};
+
+const proteus_interaction = [6][3]f64{
+    .{ 0, 0, 0 },
+    .{ 0, 0, 1 },
+    .{ 0, 0, 0 },
+    .{ 0, 0, 0 },
+    .{ 0, 0, 0 },
+    .{ -1, 0, 0 },
+};
+
+pub fn apply(state: *runtime.State, robot: RobotId) void {
+    switch (robot) {
+        .hydrus => hydrus(state),
+        .proteus => proteus(state),
+    }
+}
+
+fn baseline(state: *runtime.State) void {
+    const control = &state.context.control;
+    control.camera_forward = .{ 0, 1, 0 };
+    control.target_orientation = .{ 0, 0, 0, 1 };
+    control.goal_dist_threshold = 1;
+    control.thrustor_saturate = 5;
+    control.ibvs_center_deadband = 0.05;
+    control.ibvs_target_height = 0.9;
+    control.desired_2d_object_height = 0.9;
+    control.ibvs_interaction_cols = 3;
+}
+
+fn writeTam(state: *runtime.State, rows: []const math.Vector6f) void {
+    var tam: [8]math.Vector6f = @splat(@splat(0));
+    for (rows, 0..) |row, index| tam[index] = row;
+    state.context.control.tam = tam;
+    state.context.control.tam_len = @intCast(rows.len);
+}
+
+fn hydrus(state: *runtime.State) void {
+    baseline(state);
+    const control = &state.context.control;
+    control.rotation_limit = .{ 0, 0, 100 };
+    control.odometry = hydrus_odometry;
+    control.ibvs_interaction = hydrus_interaction;
+    writeTam(state, &hydrus_tam);
+    state.context.mission.mission_id = .prequalify_robosub;
+}
+
+fn proteus(state: *runtime.State) void {
+    baseline(state);
+    const control = &state.context.control;
+    control.rotation_limit = .{ 0.3, 0, 100 };
+    control.odometry = proteus_odometry;
+    control.ibvs_target_height = 0.35;
+    control.desired_2d_object_height = 0.35;
+    control.ibvs_interaction = proteus_interaction;
+    writeTam(state, &proteus_tam);
+    state.context.mission.mission_id = .mission_control;
+}
+
+fn rowIsZero(row: math.Vector6f) bool {
+    inline for (0..6) |column| if (row[column] != 0) return false;
+    return true;
+}
+
+fn assertRobot(
+    comptime name: []const u8,
+    comptime tam: []const math.Vector6f,
+    comptime odometry: runtime.OdometryPid,
+    comptime interaction: [6][3]f64,
+    comptime rotation_limit: math.Vector3f,
+    comptime camera_forward: math.Vector3f,
+) void {
+    @setEvalBranchQuota(100_000);
+    if (tam.len == 0 or tam.len > 8) @compileError(name ++ ": tam length out of range");
+    var last_nonzero: usize = 0;
+    for (tam, 0..) |row, index| {
+        inline for (0..6) |column| {
+            if (!std.math.isFinite(row[column])) @compileError(name ++ ": TAM gain is not finite");
+        }
+        if (!rowIsZero(row)) last_nonzero = index + 1;
+    }
+    if (last_nonzero != tam.len) @compileError(name ++ ": TAM length does not match the last nonzero row");
+
+    inline for (.{ odometry.kp, odometry.ki, odometry.kd }) |gains| {
+        inline for (0..6) |column| {
+            if (!std.math.isFinite(gains[column])) @compileError(name ++ ": odometry gain is not finite");
+        }
+    }
+    if (!std.math.isFinite(odometry.rotation_gate)) @compileError(name ++ ": rotation_gate is not finite");
+    for (interaction) |row| {
+        for (row) |gain| {
+            if (!std.math.isFinite(gain)) @compileError(name ++ ": interaction gain is not finite");
+        }
+    }
+    if (!(math.length3f(camera_forward) > 1e-4)) @compileError(name ++ ": camera_forward has zero length");
+
+    const forces = bc.ThrustDirections.fromTamLinearForces(tam) catch {
+        @compileError(name ++ ": TAM forces are not finite");
+    };
+    const moments = bc.ThrustDirections.fromTamMoments(tam) catch {
+        @compileError(name ++ ": TAM moments are not finite");
+    };
+    if (moments.rank != 3) @compileError(name ++ ": TAM does not torque about roll, pitch, and yaw");
+    if (forces.rank == 0) @compileError(name ++ ": TAM produces no body force");
+
+    const axes = [3]math.Vector3f{ .{ 1, 0, 0 }, .{ 0, 1, 0 }, .{ 0, 0, 1 } };
+    const axis_names = [_][]const u8{ "X", "Y", "Z" };
+    inline for (axes, axis_names, 0..) |axis, axis_name, i| {
+        const direct = forces.alongThrust(axis);
+        if (@abs(direct[i]) > 1e-3) continue;
+        var recovered = false;
+        for (forces.basis[0..forces.rank]) |thrust| {
+            const covered = bc.coverForce(forces, moments, axis + thrust, rotation_limit, camera_forward);
+            if (@abs(covered.force[i]) > 1e-3) recovered = true;
+        }
+        if (!recovered) @compileError(name ++ ": body " ++ axis_name ++ " force is not in the TAM and coverForce cannot recover it");
+    }
+}
+
+comptime {
+    if (proteus_tam.len != 6) @compileError("Proteus requires six TAM rows");
+    assertRobot("hydrus", &hydrus_tam, hydrus_odometry, hydrus_interaction, .{ 0, 0, 100 }, .{ 0, 1, 0 });
+    assertRobot("proteus", &proteus_tam, proteus_odometry, proteus_interaction, .{ 0.3, 0, 100 }, .{ 0, 1, 0 });
+}
+
 const object_clearance: f64 = 2;
 
 /// World +Y. The live approach uses this when the vehicle position is unavailable.

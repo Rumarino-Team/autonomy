@@ -4,7 +4,6 @@ const Auv = @import("../Auv.zig");
 const math = @import("../math.zig");
 const Scene = @import("Scene.zig");
 const sim = @import("support.zig");
-const MissionConfig = @import("../MissionConfig.zig");
 const MujocoBackend = @import("mujoco.zig").MujocoBackend;
 const forces = @import("forces.zig");
 const Sensors = @import("sensors.zig");
@@ -93,10 +92,8 @@ failed: bool = false,
 live: bool = false,
 started: std.Io.Clock.Timestamp,
 
-pub fn init(self: *Session, allocator: std.mem.Allocator, io: std.Io, config: *const MissionConfig.MissionConfig, tam_len: usize, realtime: bool) !void {
-    const robot_name = config.sim_robot.slice() catch return error.InvalidPath;
-    const scene_name = config.sim_scene.slice() catch return error.InvalidPath;
-    if (tam_len == 0 or tam_len > MissionConfig.thruster_count) return error.InvalidThrusterCount;
+pub fn init(self: *Session, allocator: std.mem.Allocator, io: std.Io, robot_name: []const u8, scene_name: []const u8, tam_len: usize, realtime: bool) !void {
+    if (tam_len == 0 or tam_len > runtime.thruster_count) return error.InvalidThrusterCount;
     self.* = .{
         .io = io,
         .robot_catalog = .{},
@@ -118,23 +115,12 @@ pub fn init(self: *Session, allocator: std.mem.Allocator, io: std.Io, config: *c
     var robot_reader = Io.Reader.fixed(robot_bytes);
     self.robot_catalog = .{ .backing = robot_bytes };
     try readCatalog(&robot_reader, compile.RobotCatalog, &self.robot_catalog);
-    self.scene_catalog = switch (config.sim_scene_catalog) {
-        .embedded_bin => blk: {
-            const bytes = alignedEmbed(@embedFile("scenes.bin"));
-            var reader = Io.Reader.fixed(bytes);
-            var catalog: compile.SceneCatalog = .{ .backing = bytes };
-            try readCatalog(&reader, compile.SceneCatalog, &catalog);
-            break :blk catalog;
-        },
-        .file => blk: {
-            const path = config.sim_scene_catalog_path.slice() catch return error.InvalidPath;
-            if (path.len == 0) return error.MissingSceneCatalogPath;
-            const bytes = try std.Io.Dir.cwd().readFileAllocOptions(io, path, allocator, .limited(std.math.maxInt(usize)), .of(u64), null);
-            var reader = Io.Reader.fixed(bytes);
-            var catalog: compile.SceneCatalog = .{ .backing = bytes };
-            try readCatalog(&reader, compile.SceneCatalog, &catalog);
-            break :blk catalog;
-        },
+    self.scene_catalog = blk: {
+        const bytes = alignedEmbed(@embedFile("scenes.bin"));
+        var reader = Io.Reader.fixed(bytes);
+        var catalog: compile.SceneCatalog = .{ .backing = bytes };
+        try readCatalog(&reader, compile.SceneCatalog, &catalog);
+        break :blk catalog;
     };
 
     const robot_slot = find_robot: {

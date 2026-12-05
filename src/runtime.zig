@@ -46,7 +46,7 @@ const SensorContext = struct {
     };
 };
 
-const PerceptionContext = struct {
+pub const PerceptionContext = struct {
     persistent_objects_array: [Auv.Frame.max_objects]Auv.Object,
     seen_objects_len: u8, // TODO: Can we replace this with a slice?
     persistent_2d_objects_array: [Auv.Frame.max_objects]Auv.Object2d,
@@ -69,7 +69,7 @@ pub const OdometryPid = struct {
 const DOF6 = 6;
 const DOF3  = 3;
 
-const ControlContext = struct{
+pub const ControlContext = struct {
     target_position: Vector3,
     target_orientation: Vector4,
     translation : ?Vector3,
@@ -129,7 +129,7 @@ const ControlContext = struct{
     };
 };
 
-const Goal = struct {
+pub const Goal = struct {
     position: Vector3,
     look_at: Vector3,
 };
@@ -163,7 +163,7 @@ pub const MissionRequest = struct {
     pending: bool,
 };
 
-const MissionContext = struct {
+pub const MissionContext = struct {
     step: []const u8,
     goal_queue_buf: [100]Goal = @splat(std.mem.zeroes(Goal)),
     queue: std.Deque(Goal) = undefined,
@@ -413,21 +413,47 @@ const control_tx = IO.Schema(.{ .Data = ControlContext, .selection = .published 
 const control_rx = IO.Schema(.{ .Data = ControlContext, .selection = .controllable }, .rx);
 pub const control_packet_capacity = packetCapacity(control_tx, control_rx);
 pub const ControlChannel = IO.LocalChannel(control_packet_capacity);
-pub const ControlEndpoint = IO.Endpoint(ControlChannel, Protocol,
+/// Vehicle side. Publishes control and receives the controllable fields.
+pub const ControlEndpoint = IO.Endpoint(IO.AnyChannel, Protocol,
     .{ .Data = ControlContext, .selection = .published },
     .{ .Data = ControlContext, .selection = .controllable });
+/// Laptop side. The published fields are an unannotated struct so the schema matches.
+pub const PublishedControl = struct {
+    target_position: Vector3,
+    target_orientation: Vector4,
+    translation: ?Vector3,
+    available_pose_axes: [6]bool,
+    force_error: Vector3,
+    desired_2d_position: Vector2,
+    desired_2d_object_height: f64,
+    odometry: OdometryPid,
+    commanded_thrusters: [8]f64,
+    thrusters: [8]f64,
+};
+pub const PeerControlEndpoint = IO.Endpoint(IO.AnyChannel, Protocol,
+    .{ .Data = ControlContext, .selection = .controllable },
+    .{ .Data = PublishedControl });
+/// Vehicle binds these. The viewer binds the matching `viewer_*` port and sends here.
+pub const PeerPorts = struct {
+    pub const control: u16 = 7101;
+    pub const mission: u16 = 7102;
+    pub const perception: u16 = 7103;
+    pub const viewer_control: u16 = 7111;
+    pub const viewer_mission: u16 = 7112;
+    pub const viewer_perception: u16 = 7113;
+};
 
 const mission_schema = IO.Schema(.{ .Data = MissionContext, .selection = .controllable }, .tx);
 pub const mission_packet_capacity = packetCapacity(mission_schema, mission_schema);
 pub const MissionChannel = IO.LocalChannel(mission_packet_capacity);
-pub const MissionEndpoint = IO.Endpoint(MissionChannel, Protocol,
+pub const MissionEndpoint = IO.Endpoint(IO.AnyChannel, Protocol,
     .{ .Data = MissionContext, .selection = .controllable },
     .{ .Data = MissionContext, .selection = .controllable });
 
 const perception_schema = IO.Schema(.{ .Data = PerceptionContext, .selection = .runtime }, .tx);
 pub const perception_packet_capacity = packetCapacity(perception_schema, perception_schema);
 pub const PerceptionChannel = IO.LocalChannel(perception_packet_capacity);
-pub const PerceptionEndpoint = IO.Endpoint(PerceptionChannel, Protocol,
+pub const PerceptionEndpoint = IO.Endpoint(IO.AnyChannel, Protocol,
     .{ .Data = PerceptionContext, .selection = .runtime },
     .{ .Data = PerceptionContext, .selection = .runtime });
 
@@ -594,35 +620,20 @@ test "tick keeps seen objects and thrusts toward the target" {
     try std.testing.expect(state.context.control.thrusters[0] > 0);
 }
 
-/// Same fields, names, and order as the published control selection.
-/// It has no `io`, so a peer can receive the runtime outputs the robot sends.
-const PublishedControl = struct {
-    target_position: Vector3,
-    target_orientation: Vector4,
-    translation: ?Vector3,
-    available_pose_axes: [6]bool,
-    force_error: Vector3,
-    desired_2d_position: Vector2,
-    desired_2d_object_height: f64,
-    odometry: OdometryPid,
-    commanded_thrusters: [8]f64,
-    thrusters: [8]f64,
-};
-
-const PeerControlEndpoint = IO.Endpoint(ControlChannel, Protocol,
-    .{ .Data = ControlContext, .selection = .controllable },
-    .{ .Data = PublishedControl });
-
 test "local channel commits teleop and publishes thrust" {
     var to_peer: IO.PacketSlot(control_packet_capacity) = .{};
     var to_robot: IO.PacketSlot(control_packet_capacity) = .{};
-    var robot = ControlEndpoint.init(.{ .tx = &to_peer, .rx = &to_robot });
-    var peer = PeerControlEndpoint.init(.{ .tx = &to_robot, .rx = &to_peer });
+    var robot_channel: ControlChannel = .{ .tx = &to_peer, .rx = &to_robot };
+    var peer_channel: ControlChannel = .{ .tx = &to_robot, .rx = &to_peer };
+    var robot = ControlEndpoint.init(IO.AnyChannel.init(&robot_channel));
+    var peer = PeerControlEndpoint.init(IO.AnyChannel.init(&peer_channel));
 
     var mission_to_peer: IO.PacketSlot(mission_packet_capacity) = .{};
     var mission_to_robot: IO.PacketSlot(mission_packet_capacity) = .{};
-    var mission_robot = MissionEndpoint.init(.{ .tx = &mission_to_peer, .rx = &mission_to_robot });
-    var mission_peer = MissionEndpoint.init(.{ .tx = &mission_to_robot, .rx = &mission_to_peer });
+    var mission_robot_channel: MissionChannel = .{ .tx = &mission_to_peer, .rx = &mission_to_robot };
+    var mission_peer_channel: MissionChannel = .{ .tx = &mission_to_robot, .rx = &mission_to_peer };
+    var mission_robot = MissionEndpoint.init(IO.AnyChannel.init(&mission_robot_channel));
+    var mission_peer = MissionEndpoint.init(IO.AnyChannel.init(&mission_peer_channel));
 
     var state = init(std.testing.io);
     state.devices.control = &robot;

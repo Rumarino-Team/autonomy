@@ -85,17 +85,35 @@ pub fn build(b: *std.Build) !void {
     exe.root_module.link_libc = true;
     exe.root_module.addIncludePath(b.path("include"));
     b.installArtifact(exe);
+    const raylib_dep = b.dependency("raylib_zig", .{
+        .target = target,
+        .optimize = optimize,
+    });
+    const raylib = raylib_dep.module("raylib");
+    const raylib_artifact = raylib_dep.artifact("raylib");
     if (simulator) {
-        const raylib_dep = b.dependency("raylib_zig", .{
-            .target = target,
-            .optimize = optimize,
-        });
-        const raylib = raylib_dep.module("raylib");
-        const raylib_artifact = raylib_dep.artifact("raylib");
         exe.root_module.addImport("raylib", raylib);
         exe.root_module.linkLibrary(raylib_artifact);
     }
-    const viewer_gstreamer = b.option(bool, "viewer-gstreamer", "Enable standard RTP video in the viewer using GStreamer") orelse false;
+    const viewer_options = b.addOptions();
+    viewer_options.addOption(bool, "simulator", false);
+    const viewer_mod = b.createModule(.{
+        .root_source_file = b.path("src/viewer.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{.{ .name = "raylib", .module = raylib }},
+    });
+    viewer_mod.addOptions("build_options", viewer_options);
+    const viewer = b.addExecutable(.{
+        .name = "viewer",
+        .root_module = viewer_mod,
+    });
+    viewer.root_module.linkLibrary(raylib_artifact);
+    const install_viewer = b.addInstallArtifact(viewer, .{});
+    const viewer_step = b.step("viewer", "Build the laptop endpoint viewer");
+    viewer_step.dependOn(&install_viewer.step);
+    const viewer_gstreamer = b.option(bool, "viewer-gstreamer", "Enable the GStreamer RTP relay test") orelse false;
     const run_step = b.step("run", "Run the app");
     const run_cmd = b.addRunArtifact(exe);
     run_step.dependOn(&run_cmd.step);
