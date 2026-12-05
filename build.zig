@@ -19,8 +19,10 @@ pub fn build(b: *std.Build) !void {
     });
 
     const simulator = b.option(bool, "simulator", "Compile the native Zig/MuJoCo simulator") orelse false;
+    const peers = b.option(bool, "peers", "Compile UDP peer endpoints") orelse false;
     const build_options = b.addOptions();
     build_options.addOption(bool, "simulator", simulator);
+    build_options.addOption(bool, "peers", peers);
     exe.root_module.addOptions("build_options", build_options);
     var mujoco_build_step: ?*std.Build.Step = null;
     if (simulator) {
@@ -97,6 +99,7 @@ pub fn build(b: *std.Build) !void {
     }
     const viewer_options = b.addOptions();
     viewer_options.addOption(bool, "simulator", false);
+    viewer_options.addOption(bool, "peers", true);
     const viewer_mod = b.createModule(.{
         .root_source_file = b.path("src/viewer.zig"),
         .target = target,
@@ -258,52 +261,4 @@ pub fn build(b: *std.Build) !void {
         b.getInstallStep().dependOn(&install_lib_auv_proteus_hwd.step);
     }
 
-    const cmake_configure = b.addSystemCommand(&.{
-        "cmake",
-        "-B",
-        "build",
-        "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON",
-    });
-    if (@hasDecl(std.Build.Step, "addWatchInput")) {
-        try cmake_configure.step.addWatchInput(b.path("CMakeLists.txt"));
-    }
-
-    const cpu_count = std.Thread.getCpuCount() catch 1;
-    const cmake_build = b.addSystemCommand(&.{
-        "cmake",
-        "--build",
-        "build",
-        "--parallel",
-        b.fmt("{d}", .{cpu_count}),
-        "--target",
-    });
-    cmake_build.step.dependOn(&cmake_configure.step);
-
-    const stonefish = b.option(bool, "stonefish", "Build the Stonefish simulator plugin") orelse false;
-    if (stonefish) {
-        const cmake_target = "auv_stonefish_sim";
-        cmake_build.addArg(cmake_target);
-
-        if (@hasDecl(std.Build.Step, "addDirectoryWatchInput")) {
-            _ = try cmake_build.step.addDirectoryWatchInput(b.path("auvs/stonefish_sim"));
-        }
-
-        const cmake_dynlib_file = b.fmt("lib{s}{s}", .{ cmake_target, target.result.dynamicLibSuffix() });
-        const cmake_dynlib_path = b.path(b.fmt("build/{s}", .{cmake_dynlib_file}));
-
-        const install_stonefish_sim = b.addInstallFileWithDir(cmake_dynlib_path, .lib, cmake_dynlib_file);
-        install_stonefish_sim.step.dependOn(&cmake_build.step);
-
-        b.getInstallStep().dependOn(&install_stonefish_sim.step);
-
-        // Host + dlopen'd plugin can find libStonefish.so without LD_LIBRARY_PATH.
-        exe.root_module.addRPath(b.path("build/stonefish/lib"));
-        exe.root_module.addRPath(b.path("zig-out/lib"));
-        exe.root_module.addRPathSpecial("$ORIGIN/../lib");
-        exe.root_module.addRPathSpecial("$ORIGIN/../../build/stonefish/lib");
-        exe.step.dependOn(&install_stonefish_sim.step);
-        run_cmd.step.dependOn(&install_stonefish_sim.step);
-    }
-
-    cmake_build.step.dependOn(&cmake_configure.step);
 }
