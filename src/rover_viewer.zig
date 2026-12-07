@@ -3,15 +3,22 @@ const rl = @import("raylib");
 const Io = std.Io;
 const MissionIO = @import("MissionIO.zig");
 const Rover = @import("mobile/MobileRobot.zig");
+const VisionView = @import("VisionView.zig");
+const ManualView = @import("ManualView.zig");
+const Ui = @import("RoverViewerTheme.zig");
+
+const window_w = Ui.window_w;
+const window_h = Ui.window_h;
 
 pub fn main(init: std.process.Init) !void {
     const io = init.io;
     const args = try init.minimal.args.toSlice(init.arena.allocator());
-    if (args.len != 2) {
-        std.debug.print("Usage: rover-viewer ROVER_IP:8080\n", .{});
+    if (args.len != 2 and !(args.len == 4 and std.mem.eql(u8, args[2], "--preview"))) {
+        std.debug.print("Usage: rover-viewer ROVER_IP:8080 [--preview 0.0.0.0:5601]\n", .{});
         return error.InvalidArguments;
     }
     const destination = try Io.net.IpAddress.parseLiteral(args[1]);
+    if (destination != .ip4) return error.UnsupportedAddressFamily;
     const local: Io.net.IpAddress = .{ .ip4 = .unspecified(0) };
     const socket = try local.bind(io, .{ .mode = .dgram, .protocol = .udp });
     defer socket.close(io);
@@ -19,112 +26,131 @@ pub fn main(init: std.process.Init) !void {
     const telemetry = try telemetry_addr.bind(io, .{ .mode = .dgram, .protocol = .udp });
     defer telemetry.close(io);
 
-    rl.initWindow(720, 460, "Rover actuator control");
+    rl.initWindow(window_w, window_h, "Rover control");
     defer rl.closeWindow();
+    centerWindow(window_w, window_h);
+
+    var preview: VisionView.Preview = .{};
+    defer preview.close();
+    var panel: VisionView.Panel = .{};
+    defer panel.clear();
+    const preview_configured = args.len == 4;
+    if (preview_configured) {
+        const bind = try Io.net.IpAddress.parseLiteral(args[3]);
+        const filter: ?Io.net.Ip4Address = destination.ip4;
+        try preview.start(io, bind, filter);
+    }
+
     rl.setTargetFPS(60);
     var client_id: u64 = undefined;
     Io.random(io, std.mem.asBytes(&client_id));
     client_id |= 1;
-    var request_id: u64 = 0;
     var last_send: f64 = -1;
-    var last_query: f64 = -1;
-    var last_status: f64 = -10;
+    var last_filter_send: f64 = -1;
+    var last_follow_tune_send: f64 = -1;
     var last_frame: f64 = -10;
-    var running = false;
-    var enabled = false;
-    var values = [_]f32{ 0, 0, 0 };
-    var reported = Rover.DirectCommand{ .left = 0, .right = 0, .steering = 0 };
-    var reported_active = false;
-    var drag: ?usize = null;
+    var manual: ManualView.State = .{};
+    var reported = Rover.TelemetryDoc{};
+    var was_driving = false;
     var run_id: u64 = 0;
-    const names = [_][:0]const u8{ "Left motor", "Right motor", "Steering" };
     var buf: [65536]u8 align(8) = undefined;
     const nonblocking: Io.Timeout = .{ .duration = .{ .clock = .awake, .raw = .zero } };
+    const layout = Ui.Layout.window();
     while (!rl.windowShouldClose()) {
         const now = rl.getTime();
         for (0..32) |_| {
-            const message = socket.receiveTimeout(io, &buf, nonblocking) catch break;
-            const status = MissionIO.decodeRuntimeStatus(message.data) catch continue;
-            if (status.accepted_client_id != client_id or status.active_config.runtime.mission_profile != .mentorpi_acker) continue;
-            last_status = now;
-            running = status.state == .running;
-            if (run_id != status.run_id) {
-                enabled = false;
-                values = .{ 0, 0, 0 };
-                run_id = status.run_id;
-            }
-        }
-        for (0..32) |_| {
             const message = telemetry.receiveTimeout(io, &buf, nonblocking) catch break;
+            if (message.from != .ip4 or !std.mem.eql(u8, &message.from.ip4.bytes, &destination.ip4.bytes)) continue;
             const doc = MissionIO.decodeTelemetryFrame(Rover.TelemetryDoc, message.data) catch continue;
-            if (doc.rover.run_id != run_id) continue;
-            reported = doc.rover.direct;
-            reported_active = doc.rover.direct_active;
+            if (run_id != doc.rover.run_id) {
+                manual.enabled = false;
+                manual.values = .{ 0, 0, 0 };
+                manual.drag = null;
+                run_id = doc.rover.run_id;
+            }
+            reported = doc;
             last_frame = now;
         }
-        const connected = now - last_status < 1 and now - last_frame < 1 and running;
-        if (!connected or !rl.isWindowFocused()) {
-            enabled = false;
-            values = .{ 0, 0, 0 };
+        const live = now - last_frame < 1;
+        const connected = live and reported.rover.runtime_state == .running;
+        const typing = panel.editing();
+        const focused = rl.isWindowFocused();
+
+        panel.observe(&preview, reported.rover, now);
+        switch (panel.input(reported.rover, connected, layout)) {
+            .none => {},
+            .propose => sendVlmPrompt(io, socket, &destination, panel.promptText()),
+            .follow => send(io, socket, &destination, Rover.Follow.StartDoc{}),
+            .cancel => send(io, socket, &destination, Rover.Follow.CancelDoc{}),
+            .filters => |filters| {
+                if (now - last_filter_send >= 0.1) {
+                    last_filter_send = now;
+                    send(io, socket, &destination, Rover.VisionFilterDoc{ .filters = filters });
+                }
+            },
+            .follow_tune => |tune| {
+                if (now - last_follow_tune_send >= 0.1) {
+                    last_follow_tune_send = now;
+                    send(io, socket, &destination, Rover.FollowTuneDoc{ .tune = tune });
+                }
+            },
         }
-        if (now - last_query >= 0.25) {
-            last_query = now;
-            send(io, socket, &destination, MissionIO.RuntimeRequest{ .client_id = client_id, .request_id = 0, .action = .query });
+
+        ManualView.input(&manual, layout, typing, connected, focused);
+
+        const direction = ManualView.directionInput(rl.getMousePosition(), layout);
+        const driving = !typing and manual.enabled and connected and focused and rl.isKeyDown(.space) and
+            (was_driving or rl.isKeyPressed(.space));
+        if (was_driving and !driving) {
+            send(io, socket, &destination, Rover.ManualStopDoc{});
+            manual.values = .{ 0, 0, 0 };
+            manual.drag = null;
         }
-        if (rl.isKeyPressed(.s)) {
-            request_id += 1;
-            send(io, socket, &destination, MissionIO.RuntimeRequest{ .client_id = client_id, .request_id = request_id, .action = .start });
-        }
-        if (rl.isKeyPressed(.x)) {
-            enabled = false;
-            values = .{ 0, 0, 0 };
-            request_id += 1;
-            send(io, socket, &destination, MissionIO.RuntimeRequest{ .client_id = client_id, .request_id = request_id, .action = .stop });
-        }
-        if (connected and rl.isKeyPressed(.e)) enabled = !enabled;
-        if (!enabled) values = .{ 0, 0, 0 };
-        const mouse = rl.getMousePosition();
-        if (enabled and rl.isMouseButtonPressed(.left)) {
-            for (0..3) |i| {
-                const rect = sliderRect(i);
-                if (rl.checkCollisionPointRec(mouse, rect)) drag = i;
-            }
-        }
-        if (!rl.isMouseButtonDown(.left)) drag = null;
-        if (drag) |i| {
-            if (enabled) {
-                const rect = sliderRect(i);
-                values[i] = std.math.clamp((mouse.x - rect.x) / rect.width * 2 - 1, -1, 1);
-            }
-        }
-        if (enabled and connected and now - last_send >= 0.1) {
+        if (driving and (!was_driving or now - last_send >= 0.1)) {
             last_send = now;
-            send(io, socket, &destination, Rover.DirectDoc{ .command = .{ .left = values[0], .right = values[1], .steering = values[2] } });
+            switch (manual.mode) {
+                .actuators => send(io, socket, &destination, Rover.DirectDoc{ .command = .{
+                    .left = manual.values[0],
+                    .right = manual.values[1],
+                    .steering = manual.values[2],
+                } }),
+                .teleop => send(io, socket, &destination, Rover.TeleopDoc{ .direction = direction }),
+                .none => unreachable,
+            }
         }
+        was_driving = driving;
+
         rl.beginDrawing();
-        rl.clearBackground(.{ .r = 18, .g = 24, .b = 32, .a = 255 });
-        rl.drawText("Rover actuator control", 30, 24, 28, rl.Color.white);
-        rl.drawText(if (connected) "Telemetry connected" else "Waiting for rover telemetry", 30, 67, 18, if (connected) rl.Color.green else rl.Color.orange);
-        rl.drawText("S  Start    X  Stop    E  Enable / disable", 30, 100, 18, rl.Color.light_gray);
-        rl.drawText(if (enabled) "Direct control enabled" else "Direct control disabled", 30, 130, 18, if (enabled) rl.Color.green else rl.Color.light_gray);
-        const actual = [_]f32{ reported.left, reported.right, reported.steering };
-        for (0..3) |i| {
-            const rect = sliderRect(i);
-            const y: i32 = @intFromFloat(rect.y);
-            rl.drawText(names[i], 30, y - 5, 18, rl.Color.white);
-            rl.drawRectangleRec(rect, rl.Color.dark_gray);
-            rl.drawCircle(@intFromFloat(rect.x + (values[i] + 1) * rect.width / 2), y + 8, 8, if (enabled) rl.Color.sky_blue else rl.Color.gray);
-            rl.drawText(rl.textFormat("%+.2f", .{@as(f64, values[i])}), 515, y - 4, 18, rl.Color.white);
-            rl.drawText(rl.textFormat("sent %+.2f", .{@as(f64, actual[i])}), 590, y - 4, 15, rl.Color.light_gray);
-        }
-        rl.drawText(if (reported_active) "Rover reports direct control active" else "Rover reports motors stopped or mission mode", 30, 380, 16, rl.Color.light_gray);
+        rl.clearBackground(Ui.Theme.bg);
+        const status_text_top: [:0]const u8 = if (!live) "Waiting for telemetry" else if (connected) "RUNNING" else "CONNECTING";
+        const battery_fresh = live and Rover.Follow.fresh(reported.rover.battery_timestamp_ns, reported.rover.timestamp_ns, 5 * std.time.ns_per_s);
+        const battery_text: [:0]const u8 = if (battery_fresh)
+            rl.textFormat("Battery %.2f V", .{@as(f64, @floatFromInt(reported.rover.battery_mv)) / 1000.0})
+        else
+            "Battery —";
+        Ui.drawTopBar(status_text_top, connected, battery_text);
+        panel.draw(reported.rover, now, live, preview_configured, layout);
+        ManualView.draw(&manual, layout, reported.rover, direction, connected, driving);
         rl.endDrawing();
     }
-    if (enabled) send(io, socket, &destination, Rover.DirectDoc{ .command = .{ .left = 0, .right = 0, .steering = 0 } });
+    if (was_driving) send(io, socket, &destination, Rover.ManualStopDoc{});
 }
 
-fn sliderRect(i: usize) rl.Rectangle {
-    return .{ .x = 190, .y = 190 + @as(f32, @floatFromInt(i)) * 55, .width = 300, .height = 16 };
+fn centerWindow(width: i32, height: i32) void {
+    const monitor = rl.getCurrentMonitor();
+    const origin = rl.getMonitorPosition(monitor);
+    const x: i32 = @intFromFloat(origin.x);
+    const y: i32 = @intFromFloat(origin.y);
+    rl.setWindowPosition(x + @max(0, @divTrunc(rl.getMonitorWidth(monitor) - width, 2)), y + @max(0, @divTrunc(rl.getMonitorHeight(monitor) - height, 2)));
+}
+
+fn sendVlmPrompt(io: Io, socket: Io.net.Socket, destination: *const Io.net.IpAddress, prompt: []const u8) void {
+    if (prompt.len == 0) return;
+    var doc: Rover.VlmPromptDoc = .{};
+    const n = @min(prompt.len, doc.bytes.len);
+    @memcpy(doc.bytes[0..n], prompt[0..n]);
+    doc.len = @intCast(n);
+    send(io, socket, destination, doc);
 }
 
 fn send(io: Io, socket: Io.net.Socket, destination: *const Io.net.IpAddress, value: anytype) void {

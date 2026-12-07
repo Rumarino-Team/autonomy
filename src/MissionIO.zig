@@ -934,7 +934,7 @@ test "runtime control requests deduplicate and queries refresh accepted ids" {
 
 test "direct control works without UDP and clears commands on restart" {
     const io = std.testing.io;
-    var config = MissionConfig.startup_config;
+    var config = MissionConfig.mission_profiles.stonefish_sim;
     config.runtime.telemetry_transport = .disabled;
     var telemetry: Telemetry = try .init(io, config, false);
     defer telemetry.deinit(io);

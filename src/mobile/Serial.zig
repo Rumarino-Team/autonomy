@@ -8,6 +8,7 @@ pub const default_device: [:0]const u8 = "/dev/rrc";
 const sync = [2]u8{ 0xaa, 0x55 };
 const header_size = 4;
 const max_frame_size = header_size + std.math.maxInt(u8) + 1;
+const system_function = 0x00;
 const motor_function = 0x03;
 const pwm_servo_function = 0x04;
 const imu_function = 0x07;
@@ -30,6 +31,8 @@ pub const ImuSample = struct {
     angular_velocity: [3]f32,
     received_at: Io.Clock.Timestamp,
 };
+
+pub const BatterySample = struct { millivolts: u16, received_at: Io.Clock.Timestamp };
 
 /// One owner calls the port methods and serializes outgoing packets.
 pub const Port = struct {
@@ -87,6 +90,19 @@ pub const Port = struct {
         self.* = undefined;
     }
 
+    /// Apply the motor type and battery threshold used by the stock A1 driver.
+    /// Keep the motors stopped throughout initialization.
+    pub fn configureMentorPiA1(self: *Port) !void {
+        try self.stopMotors();
+        const motor_type = encodeFixed(motor_function, &.{ 0x05, 0x02 }); // JGB27
+        const battery_level = encodeFixed(system_function, &.{ 0x01, 0xf4, 0x1a }); // 6900 mV
+        for (0..2) |_| {
+            try self.writeAll(&motor_type);
+            try self.writeAll(&battery_level);
+        }
+        try self.stopMotors();
+    }
+
     pub fn setMotorSpeeds(self: *Port, speeds: []const MotorSpeed) !void {
         var frame: [header_size + 2 + channel_count * 5 + 1]u8 = undefined;
         try self.writeAll(try encodeMotorSpeeds(&frame, speeds));
@@ -107,6 +123,10 @@ pub const Port = struct {
         var bytes: [512]u8 = undefined;
         const count = try self.readAvailable(&bytes);
         return self.parser.consume(bytes[0..count], .now(self.io, .awake));
+    }
+
+    pub fn battery(self: *const Port) ?BatterySample {
+        return self.parser.battery;
     }
 
     fn readAvailable(self: *Port, bytes: []u8) !usize {
@@ -197,6 +217,13 @@ fn encodeSteering(servo_id: u8, pulse_us: u16, duration_ms: u16) ![header_size +
     return frame;
 }
 
+fn encodeFixed(function: u8, comptime payload: []const u8) [header_size + payload.len + 1]u8 {
+    var frame: [header_size + payload.len + 1]u8 = undefined;
+    @memcpy(frame[header_size..][0..payload.len], payload);
+    finishFrame(&frame, function);
+    return frame;
+}
+
 fn finishFrame(frame: []u8, function: u8) void {
     frame[0..2].* = sync;
     frame[2] = function;
@@ -219,6 +246,7 @@ const Parser = struct {
     bytes: [max_frame_size]u8 = undefined,
     len: usize = 0,
     started_at: Io.Clock.Timestamp = undefined,
+    battery: ?BatterySample = null,
 
     fn consume(self: *Parser, bytes: []const u8, now: Io.Clock.Timestamp) ?ImuSample {
         var latest: ?ImuSample = null;
@@ -264,6 +292,10 @@ const Parser = struct {
                 continue;
             }
             if (function != imu_function) {
+                if (function == system_function and payload_len == 3 and self.bytes[header_size] == 0x04) {
+                    const millivolts = std.mem.readInt(u16, self.bytes[header_size + 1 ..][0..2], .little);
+                    if (millivolts != 0) self.battery = .{ .millivolts = millivolts, .received_at = now };
+                }
                 self.discardPrefix(end + 1, now);
                 continue;
             }
@@ -313,6 +345,22 @@ test "receive parser recovers after corrupt and truncated packets" {
     try std.testing.expectEqual(after_timeout, sample.received_at);
 }
 
+test "battery reports are decoded alongside IMU and corrupt reports ignored" {
+    var parser: Parser = .{};
+    const now: Io.Clock.Timestamp = .now(std.testing.io, .awake);
+    try std.testing.expectEqual(null, parser.consume(system_packet[0..3], now));
+    try std.testing.expectEqual(null, parser.battery);
+    try std.testing.expectEqual(null, parser.consume(system_packet[3..], now));
+    try std.testing.expectEqual(@as(u16, 8776), parser.battery.?.millivolts);
+    var bad = system_packet.*;
+    bad[5] ^= 1;
+    _ = parser.consume(&bad, now);
+    try std.testing.expectEqual(@as(u16, 8776), parser.battery.?.millivolts);
+    const imu = parser.consume(imu_packet, now);
+    try std.testing.expect(imu != null);
+    try std.testing.expectEqual(@as(u16, 8776), parser.battery.?.millivolts);
+}
+
 test "a pseudoterminal can reopen and carry commands and fragmented IMU reports" {
     const io = std.testing.io;
     const master_result = linux.open("/dev/ptmx", .{ .ACCMODE = .RDWR, .NOCTTY = true, .NONBLOCK = true, .CLOEXEC = true }, 0);
@@ -350,9 +398,11 @@ test "a pseudoterminal can reopen and carry commands and fragmented IMU reports"
     try port.setSteering(3, 1500, 50);
     try port.setMotorSpeeds(&drive_speeds);
     try port.stopMotors();
+    try port.configureMentorPiA1();
     try std.testing.expectEqual(imu_packet.len - split, linux.write(master.handle, imu_packet[split..].ptr, imu_packet.len - split));
 
-    const expected_output = steering_packet ++ drive_packet ++ stop_packet;
+    const setup = "\xaa\x55\x03\x02\x05\x02\x84" ++ "\xaa\x55\x00\x03\x01\xf4\x1a\x62";
+    const expected_output = steering_packet ++ drive_packet ++ stop_packet ++ stop_packet ++ setup ++ setup ++ stop_packet;
     var output: [expected_output.len]u8 = undefined;
     var received: usize = 0;
     while (received < output.len) {

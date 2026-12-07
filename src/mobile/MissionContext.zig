@@ -46,6 +46,7 @@ fn missionControl() !void {
         MissionApi.dispatch(command, RoverMissionAdapter{}) catch |err| {
             if (err == error.MissionRestart or err == error.MissionStopped) return err;
             runtime.robot.controller.cancelWaypoint();
+            runtime.robot.follow.cancel();
             runtime.robot.target = null;
             runtime.robot.waypoint_state = .failed;
             runtime.telemetry.result = .failed;
@@ -61,9 +62,9 @@ fn directDrive() !void {
 fn yieldPoint(position: math.Vector3f, _: math.Vector3f) !void {
     if (position[2] != 0) return error.NonPlanarWaypoint;
     const waypoint: MobileRobot.Waypoint = .{ .x_m = position[0], .y_m = position[1] };
+    runtime.robot.follow = .{};
     try runtime.robot.controller.setWaypoint(waypoint);
-    runtime.robot.direct_received = null;
-    runtime.robot.direct = .{};
+    runtime.robot.clearManual();
     runtime.robot.target = waypoint;
     runtime.robot.waypoint_state = .tracking;
     runtime.telemetry.result = .none;
@@ -97,8 +98,23 @@ const RoverMissionAdapter = struct {
     }
 
     pub fn moveAroundObject(_: RoverMissionAdapter, object_class: u8, maneuver: MissionIO.MissionManeuver) !void {
+        if (maneuver != .move) return error.UnsupportedRoverManeuver;
         _ = object_class;
-        _ = maneuver;
-        return error.UnsupportedRoverManeuver;
+        runtime.robot.follow.start(@intCast(std.Io.Clock.awake.now(runtime.io).toNanoseconds()));
+        runtime.robot.controller.cancelWaypoint();
+        runtime.robot.target = null;
+        runtime.robot.waypoint_state = .waiting;
+        runtime.telemetry.result = .none;
+        runtime.telemetry.last_error = .{};
+        step = "follow_object";
+        while (runtime.robot.follow.status.active) try yieldFrame();
+        switch (runtime.robot.follow.status.state) {
+            .failed => {
+                runtime.telemetry.result = .failed;
+                MissionIO.setText(&runtime.telemetry.last_error, "Object target unavailable");
+            },
+            .canceled => runtime.telemetry.result = .stopped,
+            else => {},
+        }
     }
 };

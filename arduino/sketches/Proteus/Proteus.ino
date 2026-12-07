@@ -16,6 +16,7 @@ const uint8_t PROTOCOL_V2_READY_REPLY_TYPE = 0x80;
 const uint8_t PROTOCOL_V2_ERROR_REPLY_TYPE = 0xE0;
 const unsigned long PROTOCOL_V2_SERIAL_BAUD_RATE = 115200;
 const unsigned long PROTOCOL_V2_COMMAND_TIMEOUT_MS = 500;
+const unsigned long PROTOCOL_V2_READY_REPEAT_MS = 1000;
 const size_t PROTOCOL_V2_FLOAT32_SIZE_BYTES = 4;
 const size_t PROTOCOL_V2_COMMAND_HEADER_SIZE_BYTES = 3;
 const size_t PROTOCOL_V2_COMMAND_CRC_SIZE_BYTES = 2;
@@ -95,6 +96,7 @@ size_t expectedPacketLength = 0;
 unsigned long lastValidCommandMs = 0;
 bool receivedCommand = false;
 bool watchdogTripped = false;
+unsigned long lastReadyPacketMs = 0;
 
 uint16_t readU16LE(const uint8_t *data) {
   return static_cast<uint16_t>(data[0]) |
@@ -244,14 +246,20 @@ void setup() {
 
   delay(5000);
   sendReadyPacket();
+  lastReadyPacketMs = millis();
 }
 
-void serialEvent() {
+void pollSerialInput() {
   while (Serial.available() > 0)
     consumeSerialByte(static_cast<uint8_t>(Serial.read()));
 }
 
 void loop() {
+  pollSerialInput();
+  if (millis() - lastReadyPacketMs >= PROTOCOL_V2_READY_REPEAT_MS) {
+    sendReadyPacket();
+    lastReadyPacketMs = millis();
+  }
   if (receivedCommand && !watchdogTripped &&
       millis() - lastValidCommandMs >= PROTOCOL_V2_COMMAND_TIMEOUT_MS) {
     neutralizeThrusters();

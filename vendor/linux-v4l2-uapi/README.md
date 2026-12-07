@@ -1,0 +1,1 @@
+Linux V4L2 UAPI headers vendored for `build.zig` `addTranslateC` on `linux/videodev2.h`. Copied from the distro `linux-libc-dev` UAPI tree (GPL-2.0 WITH Linux-syscall-note / BSD where marked in each file). `asm/*` wrappers point at `asm-generic/` so layout matches the kernel userspace ABI without tying the repo to one machine's `/usr/include`.

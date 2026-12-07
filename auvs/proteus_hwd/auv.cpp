@@ -72,7 +72,8 @@ static constexpr int kZedFps = 30;
 static constexpr int kZedStreamPort = 5610; // 0 = off
 static constexpr bool kLogCls = false;
 static constexpr bool kZedMetrics = false;
-static constexpr sl::RESOLUTION kZedResolution = sl::RESOLUTION::HD720;
+// ZED X Nano supports HD1200/HD1080/SVGA/AUTO; HD720 is invalid for this model.
+static constexpr sl::RESOLUTION kZedResolution = sl::RESOLUTION::HD1200;
 static constexpr auto kFrameTimeout = std::chrono::seconds(1);
 static constexpr auto kFrameRetryInterval = std::chrono::milliseconds(1);
 static constexpr uint32_t kZedFrameGrabError = 0x1000;

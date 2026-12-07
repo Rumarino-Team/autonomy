@@ -1,0 +1,10 @@
+{
+  "camera_xyz_m": [0.065, 0.0, 0.103],
+  "camera_rpy_deg": [0.0, 0.0, 0.0],
+  "front_bumper_x_m": 0.171,
+  "rear_bumper_x_m": -0.061,
+  "body_width_m": 0.163,
+  "body_height_m": 0.161,
+  "wheelbase_m": 0.145,
+  "max_steering_rad": 0.4
+}

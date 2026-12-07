@@ -130,11 +130,25 @@ pub fn Vehicle(comptime Robot: type) type {
         }
 
         fn serviceWithoutFrame() !void {
-            try presentTelemetryFrame(null);
+            if (comptime simulator_enabled and !mobile_backend) {
+                try presentTelemetryFrame(null);
+            } else if (comptime hardware_auv) {
+                telemetry_doc = Wire.emptyTelemetry();
+                telemetry.publishTelemetry(io, &telemetry_doc);
+            }
             try pollCommands();
         }
 
         fn waitForReadyOnBackend() !void {
+            if (comptime hardware_auv) {
+                if (std.c.getenv("AUV_SKIP_SERIAL_READY")) |value| {
+                    if (value[0] != 0 and value[0] != '0') return;
+                }
+            }
+            // Opening /dev/ttyACM0 resets the Mega; firmware sends READY after ~5 s.
+            if (comptime hardware_auv) {
+                try Io.sleep(io, .fromMilliseconds(5500), .awake);
+            }
             const max_retries = 1000;
             for (0..max_retries + 1) |attempt| {
                 try serviceWithoutFrame();
@@ -153,6 +167,7 @@ pub fn Vehicle(comptime Robot: type) type {
                 step,
                 &pending,
             );
+            if (comptime mobile_backend) telemetry_doc.rover.runtime_state = telemetry.state;
             telemetry.publishTelemetry(io, &telemetry_doc);
             if (comptime simulator_enabled) {
                 if (visualizer != null) {
@@ -172,7 +187,7 @@ pub fn Vehicle(comptime Robot: type) type {
 
             var actuator_cmd: Robot.ActuatorCommand = .{};
             if (comptime mobile_backend and @hasDecl(Robot, "fillDirect")) {
-                if (!robot.fillDirect(io, &actuator_cmd)) robot.update(&observations, &config, elapsed, &actuator_cmd);
+                if (!robot.fillDirect(io, &config, &actuator_cmd)) robot.update(&observations, &config, elapsed, &actuator_cmd);
             } else if (config.mission_id == .thruster_control) {
                 actuator_cmd.len = telemetry.direct_len;
                 @memcpy(actuator_cmd.values[0..actuator_cmd.len], telemetry.direct_values[0..actuator_cmd.len]);
@@ -215,12 +230,13 @@ pub fn Vehicle(comptime Robot: type) type {
                         visualizer = embedded;
                     }
                 }
+                if (comptime !mobile_backend) return;
             }
 
             try serviceWithoutFrame();
             try config.validate();
             if (comptime mobile_backend) {
-                try robot.bind(io, &config);
+                try robot.bind(io, &config, allocator);
                 mission_active = true;
                 errdefer {
                     mission_active = false;
@@ -273,6 +289,11 @@ pub fn Vehicle(comptime Robot: type) type {
                     const path = config.runtime.serial_port.sentinelSlice() catch return error.InvalidPath;
                     serial = try Serial.Port.init(io, path);
                     try waitForReadyOnBackend();
+                    if (serial) |*port| {
+                        const neutral = Serial.encode(&@splat(0));
+                        port.writeAll(&neutral, 100) catch {};
+                        _ = try readSerialReplies();
+                    }
                     std.log.info("READY on {s} at 115200 baud", .{path});
                 }
             }
@@ -367,6 +388,7 @@ pub fn Vehicle(comptime Robot: type) type {
             }
 
             const auv_loaded = auv orelse return error.BackendNotInitialized;
+            try pollCommands();
             if (pending_valid and pending.len > 0) {
                 const p = pending;
                 auv_loaded.setStonefishTemporalThrusters(p.values[0..p.len]);

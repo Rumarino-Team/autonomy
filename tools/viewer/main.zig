@@ -16,7 +16,7 @@ extern fn video_close() callconv(.c) void;
 const Config = struct {
     video_source: [:0]const u8,
     mission_control: bool = MissionConfig.startup_mission == .mission_control,
-    teleop_host: []const u8 = "127.0.0.1",
+    teleop_host: []const u8 = MissionConfig.default_teleop_host,
 };
 
 fn parseArgs(args: []const [:0]const u8) !Config {
@@ -56,6 +56,11 @@ fn videoDisabled(source: []const u8) bool {
 }
 
 const nonblocking: Io.Timeout = .{ .duration = .{ .clock = .awake, .raw = .zero } };
+
+fn telemetryUdpPort(addr: []const u8) !u16 {
+    const colon = std.mem.lastIndexOfScalar(u8, addr, ':') orelse return error.InvalidAddress;
+    return std.fmt.parseInt(u16, addr[colon + 1 ..], 10);
+}
 
 /// Owns all viewer UDP I/O; the Visualizer only sees decoded Input and emits Actions.
 const ViewerHost = struct {
@@ -154,8 +159,12 @@ const ViewerHost = struct {
         if (self.telemetry_transport != .udp) return .unavailable;
         if (self.telemetry == null and now - self.last_telemetry_bind >= 1) {
             self.last_telemetry_bind = now;
-            const address = Io.net.IpAddress.parseLiteral(self.telemetry_addr.slice() catch "") catch return .unavailable;
-            self.telemetry = address.bind(io, .{ .mode = .dgram, .protocol = .udp }) catch return .unavailable;
+            const literal = self.telemetry_addr.slice() catch return .unavailable;
+            _ = Io.net.IpAddress.parseLiteral(literal) catch return .unavailable;
+            const port = telemetryUdpPort(literal) catch return .unavailable;
+            // Listen on all local IPv4 interfaces; the vehicle sends UDP to the host in literal (e.g. 192.168.50.1:5600).
+            const bind_addr: Io.net.IpAddress = .{ .ip4 = .unspecified(port) };
+            self.telemetry = bind_addr.bind(io, .{ .mode = .dgram, .protocol = .udp }) catch return .unavailable;
         }
         const socket = self.telemetry orelse return .unavailable;
         if (!self.arena_ready) {
@@ -278,7 +287,7 @@ pub fn main(init: std.process.Init) !void {
         error.HelpRequested => return,
         else => return err,
     };
-    const startup = MissionConfig.startup_config;
+    const startup = MissionConfig.viewer_startup_config;
 
     var host = try ViewerHost.init(init.io, config.teleop_host, startup.runtime.teleop_port);
     var viewer = try Visualizer.init(&startup, host.client_id, config.mission_control, false);

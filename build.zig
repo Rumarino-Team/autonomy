@@ -4,6 +4,50 @@ pub fn build(b: *std.Build) !void {
     const target = b.standardTargetOptions(.{});
 
     const optimize = b.standardOptimizeOption(.{});
+    const proteus_telemetry_addr = b.option(
+        []const u8,
+        "proteus-telemetry-addr",
+        "proteus_hwd UDP telemetry address (runtime sends here; viewer binds here)",
+    ) orelse "127.0.0.1:5600";
+    const hardware_profile = b.option(
+        []const u8,
+        "hardware-profile",
+        "Compiled AUV hardware preset when -Dsimulator is false (proteus_hwd|stonefish_sim)",
+    ) orelse "stonefish_sim";
+    if (!std.mem.eql(u8, hardware_profile, "proteus_hwd") and !std.mem.eql(u8, hardware_profile, "stonefish_sim"))
+        @panic("-Dhardware-profile must be proteus_hwd or stonefish_sim");
+    const viewer_profile = b.option(
+        []const u8,
+        "viewer-profile",
+        "Mission profile compiled into the viewer (proteus_hwd|stonefish_sim|mujoco_sim)",
+    ) orelse "stonefish_sim";
+    if (!std.mem.eql(u8, viewer_profile, "proteus_hwd") and
+        !std.mem.eql(u8, viewer_profile, "stonefish_sim") and
+        !std.mem.eql(u8, viewer_profile, "mujoco_sim"))
+    {
+        @panic("-Dviewer-profile must be proteus_hwd, stonefish_sim, or mujoco_sim");
+    }
+    const startup_mission = b.option(
+        []const u8,
+        "startup-mission",
+        "Initial mission id baked into the runtime (teleop|mission_control|prequalify_robosub|thruster_control|prequalify_coco)",
+    ) orelse "mission_control";
+    const teleop_host = b.option(
+        []const u8,
+        "teleop-host",
+        "Default UDP host for viewer control packets (override with --teleop-host)",
+    ) orelse "127.0.0.1";
+    const proteus_serial_port = b.option(
+        []const u8,
+        "proteus-serial-port",
+        "Serial device compiled into the proteus_hwd preset",
+    ) orelse "/dev/ttyACM0";
+    const jetson_sysroot = b.option(
+        []const u8,
+        "jetson-sysroot",
+        "Jetson root tree for aarch64 cross-linking of the ZED plugin",
+    ) orelse null;
+    const is_native = target.query.isNative();
     const sim_abi = b.createModule(.{
         .root_source_file = b.path("src/simulator/abi.zig"),
         .target = b.graph.host,
@@ -34,9 +78,21 @@ pub fn build(b: *std.Build) !void {
     const export_mesh_step = b.step("export-mesh", "Export one Blender object mesh to a .meshbin file");
     export_mesh_step.dependOn(&install_export_mesh.step);
 
-    const cxx = b.option([]const u8, "cxx", "System C++ compiler") orelse "g++";
-    const zed_prefix = b.option([]const u8, "zed-prefix", "ZED SDK install prefix") orelse "/usr/local/zed";
-    const cuda_prefix = b.option([]const u8, "cuda-prefix", "CUDA install prefix") orelse "/usr/local/cuda";
+    const cxx_user = b.option([]const u8, "cxx", "System C++ compiler") orelse "g++";
+    const cxx: []const u8 = if (!is_native and std.mem.eql(u8, cxx_user, "g++"))
+        "aarch64-linux-gnu-g++"
+    else
+        cxx_user;
+    const zed_prefix_default = if (jetson_sysroot) |root|
+        b.fmt("{s}/usr/local/zed", .{root})
+    else
+        "/usr/local/zed";
+    const cuda_prefix_default = if (jetson_sysroot) |root|
+        b.fmt("{s}/usr/local/cuda", .{root})
+    else
+        "/usr/local/cuda";
+    const zed_prefix = b.option([]const u8, "zed-prefix", "ZED SDK install prefix") orelse zed_prefix_default;
+    const cuda_prefix = b.option([]const u8, "cuda-prefix", "CUDA install prefix") orelse cuda_prefix_default;
     const stdcxx_path = b.option(
         []const u8,
         "stdcxx-path",
@@ -61,6 +117,12 @@ pub fn build(b: *std.Build) !void {
     const build_options = b.addOptions();
     build_options.addOption(bool, "simulator", simulator);
     build_options.addOption(Vehicle, "vehicle", .auv);
+    build_options.addOption([]const u8, "proteus_telemetry_addr", proteus_telemetry_addr);
+    build_options.addOption([]const u8, "hardware_profile", hardware_profile);
+    build_options.addOption([]const u8, "viewer_profile", viewer_profile);
+    build_options.addOption([]const u8, "startup_mission", startup_mission);
+    build_options.addOption([]const u8, "teleop_host", teleop_host);
+    build_options.addOption([]const u8, "proteus_serial_port", proteus_serial_port);
     exe.root_module.addOptions("build_options", build_options);
     var mujoco_build_step: ?*std.Build.Step = null;
     if (simulator) {
@@ -109,6 +171,8 @@ pub fn build(b: *std.Build) !void {
     const raylib_dep = b.dependency("raylib_zig", .{
         .target = target,
         .optimize = optimize,
+        // Raylib 6 leaves JPEG off. The rover preview is JPEG.
+        .config = "-DSUPPORT_FILEFORMAT_JPG=1",
     });
     const raylib = raylib_dep.module("raylib");
     if (simulator) exe.root_module.addImport("raylib", raylib);
@@ -205,6 +269,7 @@ pub fn build(b: *std.Build) !void {
         .link_libc = true,
     });
     test_module.addIncludePath(b.path("include"));
+    test_module.addOptions("build_options", build_options);
     for (exe.root_module.import_table.keys(), exe.root_module.import_table.values()) |name, module| test_module.addImport(name, module);
     for (exe.root_module.link_objects.items) |object| if (object == .static_path) try test_module.link_objects.append(b.allocator, object);
     for (exe.root_module.rpaths.items) |path| try test_module.rpaths.append(b.allocator, path);
@@ -220,20 +285,43 @@ pub fn build(b: *std.Build) !void {
     test_step.dependOn(&run_exe_tests.step);
 
     if (target.result.os.tag == .linux) {
-        const mobile_options = b.addOptions();
-        mobile_options.addOption(bool, "simulator", false);
-        mobile_options.addOption(Vehicle, "vehicle", .mentorpi);
+        const mobile_build_options = b.addOptions();
+        mobile_build_options.addOption(bool, "simulator", false);
+        mobile_build_options.addOption(Vehicle, "vehicle", .mentorpi);
+        mobile_build_options.addOption([]const u8, "proteus_telemetry_addr", proteus_telemetry_addr);
+        mobile_build_options.addOption([]const u8, "hardware_profile", "mentorpi_acker");
+        mobile_build_options.addOption([]const u8, "viewer_profile", "mentorpi_acker");
+        mobile_build_options.addOption([]const u8, "startup_mission", startup_mission);
+        mobile_build_options.addOption([]const u8, "teleop_host", teleop_host);
+        mobile_build_options.addOption([]const u8, "proteus_serial_port", proteus_serial_port);
         const mobile_module = b.createModule(.{
             .root_source_file = b.path("src/main.zig"),
             .target = target,
             .optimize = optimize,
             .link_libc = true,
         });
-        mobile_module.addOptions("build_options", mobile_options);
+        mobile_module.addOptions("build_options", mobile_build_options);
+        const v4l2_uapi = b.path("vendor/linux-v4l2-uapi");
+        const v4l2_linux = b.addTranslateC(.{
+            .root_source_file = b.path("vendor/linux-v4l2-uapi/linux/videodev2.h"),
+            .target = target,
+            .optimize = optimize,
+        });
+        v4l2_linux.addIncludePath(v4l2_uapi);
+        mobile_module.addImport("v4l2_linux", v4l2_linux.createModule());
+        mobile_module.addCSourceFile(.{
+            .file = b.path("src/rover_vision/stb_write.c"),
+            .flags = &.{ "-std=c17", "-Wall", "-Wextra", "-Werror" },
+        });
+        mobile_module.addCSourceFile(.{
+            .file = b.path("src/rover_vision/stb_decode.c"),
+            .flags = &.{ "-std=c17", "-Wall", "-Wextra", "-Werror" },
+        });
         const mobile = b.addExecutable(.{ .name = "mobile-robot", .root_module = mobile_module });
         const install_mobile = b.addInstallArtifact(mobile, .{});
         const mobile_step = b.step("mobile-robot", "Build the MentorPi mission runtime");
         mobile_step.dependOn(&install_mobile.step);
+
         if (vehicle == .mentorpi) {
             b.getInstallStep().dependOn(&install_mobile.step);
             selected = mobile;
@@ -318,6 +406,28 @@ pub fn build(b: *std.Build) !void {
     const arduino_step = b.step("arduino", "Compile the Proteus Arduino sketch");
     arduino_step.dependOn(&arduino_compile.step);
 
+    const arduino_sender = b.addExecutable(.{
+        .name = "arduino_sender",
+        .root_module = b.createModule(.{
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    arduino_sender.root_module.link_libc = true;
+    arduino_sender.root_module.link_libcpp = true;
+    arduino_sender.root_module.addCSourceFile(.{
+        .file = b.path("auvs/proteus_hwd/arduino_sender.cpp"),
+        .flags = &.{ "-std=c++17", "-Wall", "-Wextra", "-Werror" },
+    });
+    arduino_sender.root_module.addCSourceFile(.{
+        .file = b.path("auvs/proteus_hwd/arduino.cpp"),
+        .flags = &.{ "-std=c++17", "-Wall", "-Wextra", "-Werror" },
+    });
+    const install_arduino_sender = b.addInstallArtifact(arduino_sender, .{});
+    b.getInstallStep().dependOn(&install_arduino_sender.step);
+    const arduino_sender_step = b.step("arduino-sender", "Build the Arduino thruster test sender");
+    arduino_sender_step.dependOn(&install_arduino_sender.step);
+
     const lib_auv_stationary_sim = b.addLibrary(.{
         .name = "auv_stationary_sim",
         .root_module = b.createModule(.{
@@ -365,12 +475,22 @@ pub fn build(b: *std.Build) !void {
     const zed = b.option(bool, "zed", "Build the ZED camera plugin (requires ZED SDK and CUDA)") orelse false;
     const zed_rtp = b.option(bool, "zed-rtp", "Enable standard RTP relay in the ZED plugin (SDK >= 5.4 and GStreamer)") orelse false;
     if (zed_rtp and !zed) @panic("-Dzed-rtp requires -Dzed");
+    if (zed and !is_native and jetson_sysroot == null) {
+        @panic("-Dzed with -Dtarget=aarch64-linux-gnu needs -Djetson-sysroot=... or tools/jetson_deploy.sh");
+    }
+    if (zed_rtp and !is_native) @panic("-Dzed-rtp cross-build is unsupported; use tools/jetson_deploy.sh");
     if (zed) {
         const lib_auv_proteus_hwd = b.addSystemCommand(&.{cxx});
         lib_auv_proteus_hwd.addArgs(&.{ "-shared", "-fPIC", "-std=c++17", "-Wall", "-Wextra", "-Werror" });
         lib_auv_proteus_hwd.addArg(if (optimize == .debug) "-O0" else "-O2");
         if (optimize == .debug)
             lib_auv_proteus_hwd.addArg("-g");
+        if (jetson_sysroot) |root| {
+            lib_auv_proteus_hwd.addArg(b.fmt("--sysroot={s}", .{root}));
+            lib_auv_proteus_hwd.addArg(b.fmt("-Wl,-rpath-link,{s}/usr/local/zed/lib", .{root}));
+            lib_auv_proteus_hwd.addArg(b.fmt("-Wl,-rpath-link,{s}/usr/local/cuda/lib64", .{root}));
+            lib_auv_proteus_hwd.addArg(b.fmt("-Wl,-rpath-link,{s}/usr/lib/aarch64-linux-gnu", .{root}));
+        }
 
         lib_auv_proteus_hwd.addArg("-o");
         const lib_auv_proteus_hwd_so = lib_auv_proteus_hwd.addOutputFileArg("libauv_proteus_hwd.so");
@@ -410,7 +530,16 @@ pub fn build(b: *std.Build) !void {
 
         const install_lib_auv_proteus_hwd = b.addInstallFileWithDir(lib_auv_proteus_hwd_so, .lib, "libauv_proteus_hwd.so");
         b.getInstallStep().dependOn(&install_lib_auv_proteus_hwd.step);
+        const proteus_hwd_step = b.step("proteus-hwd", "Build and install libauv_proteus_hwd.so");
+        proteus_hwd_step.dependOn(&install_lib_auv_proteus_hwd.step);
     }
+
+    const jetson_host = b.option([]const u8, "jetson-host", "SSH host passed to tools/jetson_deploy.sh") orelse null;
+    const jetson_deploy_cmd = b.addSystemCommand(&.{"bash"});
+    jetson_deploy_cmd.addFileArg(b.path("tools/jetson_deploy.sh"));
+    if (jetson_host) |ssh_host| jetson_deploy_cmd.setEnvironmentVariable("JETSON_HOST", ssh_host);
+    const jetson_deploy_step = b.step("jetson-deploy", "Cross-build src_3 and deploy to the Jetson");
+    jetson_deploy_step.dependOn(&jetson_deploy_cmd.step);
 
     const cmake_configure = b.addSystemCommand(&.{
         "cmake",

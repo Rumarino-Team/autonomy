@@ -2,7 +2,8 @@
 const std = @import("std");
 const bc = @import("auv/BodyControl.zig");
 const math = @import("math.zig");
-const simulator_default = @import("build_options").simulator;
+const build_options = @import("build_options");
+const simulator_default = build_options.simulator;
 
 /// Thrusters / TAM rows (max). Active count per vehicle is `tam_len`.
 pub const thruster_count = 8;
@@ -136,9 +137,49 @@ pub const path_max = 256;
 pub const name_max = 64;
 pub const control_port: u16 = 8080;
 pub const default_telemetry_addr: []const u8 = "127.0.0.1:5600";
+pub const default_teleop_host: []const u8 = build_options.teleop_host;
 pub const default_telemetry_log_path: []const u8 = "";
-pub const startup_mission: MissionId = .mission_control;
-pub const startup_profile: MissionProfileId = if (simulator_default) .mujoco_sim else .stonefish_sim;
+
+/// Static Ethernet link between the laptop ground station and the Jetson (see tools/jetson_deploy.sh).
+pub const JetsonViewerLinkConfig = struct {
+    jetson_ip: []const u8,
+    laptop_ip: []const u8,
+    telemetry_destination: []const u8,
+    telemetry_bind: []const u8,
+    rtp_video_destination: []const u8,
+    native_video_source: []const u8,
+    control_host: []const u8,
+};
+
+pub const jetson_viewer_laptop: JetsonViewerLinkConfig = .{
+    .jetson_ip = "192.168.50.2",
+    .laptop_ip = "192.168.50.1",
+    .telemetry_destination = "192.168.50.1:5600",
+    .telemetry_bind = "192.168.50.1:5600",
+    .rtp_video_destination = "192.168.50.1:5612",
+    .native_video_source = "192.168.50.2:5610",
+    .control_host = "192.168.50.2",
+};
+
+pub const startup_mission: MissionId = blk: {
+    const name = build_options.startup_mission;
+    break :blk std.meta.stringToEnum(MissionId, name) orelse
+        @compileError("invalid -Dstartup-mission");
+};
+
+pub const startup_profile: MissionProfileId = blk: {
+    if (simulator_default) break :blk .mujoco_sim;
+    const name = build_options.hardware_profile;
+    break :blk std.meta.stringToEnum(MissionProfileId, name) orelse
+        @compileError("invalid -Dhardware-profile");
+};
+
+/// Mission profile compiled into the viewer (`-Dviewer-profile=...`).
+pub const viewer_profile: MissionProfileId = blk: {
+    const name = build_options.viewer_profile;
+    break :blk std.meta.stringToEnum(MissionProfileId, name) orelse
+        @compileError("invalid -Dviewer-profile");
+};
 
 /// Compiled vehicle tuning presets.
 pub const MissionProfiles = struct {
@@ -160,6 +201,10 @@ pub const RuntimeConfig = struct {
     telemetry_transport: TelemetryTransport = .udp,
     telemetry_addr: FixedText(telemetry_addr_max) = FixedText(telemetry_addr_max).fromLiteral(default_telemetry_addr),
     telemetry_log_path: FixedText(telemetry_log_path_max) = .{},
+    camera_device: FixedText(path_max) = .{},
+    camera_width: u32 = 640,
+    camera_height: u32 = 480,
+    preview_dest: FixedText(telemetry_addr_max) = .{},
 
     pub fn operationallyEqual(a: *const RuntimeConfig, b: *const RuntimeConfig) bool {
         return a.mission_profile == b.mission_profile and textEqual(a.sensor_library, b.sensor_library) and
@@ -167,7 +212,9 @@ pub const RuntimeConfig = struct {
             textEqual(a.sim_robot, b.sim_robot) and textEqual(a.sim_scene, b.sim_scene) and
             a.sim_realtime == b.sim_realtime and
             a.teleop_port == b.teleop_port and a.telemetry_transport == b.telemetry_transport and
-            textEqual(a.telemetry_addr, b.telemetry_addr) and textEqual(a.telemetry_log_path, b.telemetry_log_path);
+            textEqual(a.telemetry_addr, b.telemetry_addr) and textEqual(a.telemetry_log_path, b.telemetry_log_path) and
+            textEqual(a.camera_device, b.camera_device) and a.camera_width == b.camera_width and
+            a.camera_height == b.camera_height and textEqual(a.preview_dest, b.preview_dest);
     }
 
     pub fn telemetryAddr(self: *const RuntimeConfig) error{InvalidTextLength}![]const u8 {
@@ -348,6 +395,9 @@ fn presetMujocoSim() MissionConfig {
 fn presetProteusHwd() MissionConfig {
     var config = presetBaseline();
     config.runtime.mission_profile = .proteus_hwd;
+    config.runtime.telemetry_transport = .udp;
+    config.runtime.telemetry_addr = FixedText(telemetry_addr_max).fromLiteral(build_options.proteus_telemetry_addr);
+    config.runtime.serial_port = FixedText(path_max).fromLiteral(build_options.proteus_serial_port);
     config.runtime.sim_robot = FixedText(name_max).fromLiteral("proteus");
     config.rotation_limit = .{ 0.3, 0, 100 };
     config.ibvs.target_height = 0.35;
@@ -551,7 +601,13 @@ pub fn textEqual(a: anytype, b: @TypeOf(a)) bool {
 }
 pub const startup_config: MissionConfig = blk: {
     var config = compiledProfile(startup_profile).*;
-    if (startup_profile == .proteus_hwd) config.mission_id = startup_mission;
+    config.mission_id = startup_mission;
+    break :blk config;
+};
+
+pub const viewer_startup_config: MissionConfig = blk: {
+    var config = compiledProfile(viewer_profile).*;
+    config.mission_id = startup_mission;
     break :blk config;
 };
 

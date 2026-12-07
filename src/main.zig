@@ -11,6 +11,7 @@ test {
         .mentorpi => {
             _ = @import("mobile/MissionContext.zig");
             _ = @import("mobile/MobileRobot.zig");
+            _ = @import("rover_vision/HistTrack.zig");
         },
         .auv => {
             _ = @import("auv/MissionContext.zig");
@@ -86,7 +87,6 @@ fn runAuvMission(allocator: std.mem.Allocator) !void {
 fn runMentorPi(init: std.process.Init) !void {
     const MissionConfig = @import("MissionConfig.zig");
     const MobileRobot = @import("mobile/MobileRobot.zig");
-    const missions = @import("mobile/MissionContext.zig");
     const shutdown_requested = &MobileRobot.shutdown_requested;
 
     const allocator = init.arena.allocator();
@@ -94,22 +94,38 @@ fn runMentorPi(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(allocator);
     if (args.len > 1 and std.mem.eql(u8, args[1], "control")) return control(io, args[2..]);
     var config = MissionConfig.mission_profiles.mentorpi_acker;
+    var use_stdin_frames = false;
     var index: usize = 1;
-    while (index < args.len) : (index += 2) {
+    while (index < args.len) {
         const option = args[index];
+        index += 1;
         if (std.mem.eql(u8, option, "--help")) {
             usage();
             return;
         }
-        if (index + 1 == args.len) return usageError();
-        const value = args[index + 1];
+        if (std.mem.eql(u8, option, "--stdin")) {
+            use_stdin_frames = true;
+            continue;
+        }
+        if (index == args.len) return usageError();
+        const value = args[index];
+        index += 1;
         if (std.mem.eql(u8, option, "--serial")) {
             config.runtime.serial_port = try MissionConfig.fixedTextFromSlice(MissionConfig.path_max, value);
         } else if (std.mem.eql(u8, option, "--telemetry")) {
             config.runtime.telemetry_addr = try MissionConfig.fixedTextFromSlice(MissionConfig.telemetry_addr_max, value);
+        } else if (std.mem.eql(u8, option, "--camera")) {
+            config.runtime.camera_device = try MissionConfig.fixedTextFromSlice(MissionConfig.path_max, value);
+        } else if (std.mem.eql(u8, option, "--preview-dest")) {
+            config.runtime.preview_dest = try MissionConfig.fixedTextFromSlice(MissionConfig.telemetry_addr_max, value);
+        } else if (std.mem.eql(u8, option, "--width")) {
+            config.runtime.camera_width = try std.fmt.parseInt(u32, value, 10);
+        } else if (std.mem.eql(u8, option, "--height")) {
+            config.runtime.camera_height = try std.fmt.parseInt(u32, value, 10);
         } else return usageError();
     }
     try config.validate();
+    Runtime.robot.use_stdin_frames = use_stdin_frames;
     const shutdown_action: std.posix.Sigaction = .{
         .handler = .{ .handler = requestShutdown },
         .mask = std.posix.sigemptyset(),
@@ -121,19 +137,9 @@ fn runMentorPi(init: std.process.Init) !void {
     try Runtime.initApp(allocator, io, false, true);
     defer Runtime.deinitApp(allocator);
     std.log.info("MentorPi mission runtime listening on UDP {d}", .{config.runtime.teleop_port});
-    var armed = false;
     while (!shutdown_requested.load(.monotonic)) {
-        if (!armed) while (!shutdown_requested.load(.monotonic)) {
-            missions.yieldFrame() catch |err| switch (err) {
-                error.MissionRestart => break,
-                error.MissionStopped => continue,
-                else => return err,
-            };
-        };
-        if (shutdown_requested.load(.monotonic)) break;
-        armed = false;
         runMentorPiMission() catch |err| switch (err) {
-            error.MissionRestart => armed = true,
+            error.MissionRestart => {},
             error.MissionStopped => Runtime.telemetry.result = .stopped,
             else => {
                 Runtime.telemetry.result = .failed;
@@ -194,6 +200,17 @@ fn control(io: Io, args: []const [:0]const u8) !void {
         try socket.send(io, &destination, try MissionIO.encodeControl(&buf, command));
         return;
     }
+    if (std.mem.eql(u8, args[1], "object")) {
+        if (args.len != 3) return usageError();
+        const class_id = try std.fmt.parseInt(u8, args[2], 10);
+        const command: MissionIO.MissionCommand = .{
+            .kind = .object,
+            .maneuver = .move,
+            .object_class = class_id,
+        };
+        try socket.send(io, &destination, try MissionIO.encodeControl(&buf, command));
+        return;
+    }
     if (args.len != 2) return usageError();
     const action = if (std.mem.eql(u8, args[1], "status")) .query else std.meta.stringToEnum(MissionIO.RuntimeAction, args[1]) orelse return usageError();
     var client_id: u64 = undefined;
@@ -201,7 +218,7 @@ fn control(io: Io, args: []const [:0]const u8) !void {
     client_id |= 1;
     const request: MissionIO.RuntimeRequest = .{ .client_id = client_id, .request_id = 1, .action = action };
     try socket.send(io, &destination, try MissionIO.encodeControl(&buf, request));
-    const deadline: Io.Clock.Timestamp = .fromNow(io, .{ .clock = .awake, .raw = .fromSeconds(2) });
+    const deadline: Io.Clock.Timestamp = .fromNow(io, .{ .clock = .awake, .raw = .fromSeconds(5) });
     var status = try receiveStatus(io, socket, &buf, client_id, deadline);
     const previous_run_id = status.run_id;
     if (action != .query) {
@@ -248,8 +265,10 @@ fn printStatus(status: @import("MissionIO.zig").RuntimeStatus) void {
 fn usage() void {
     std.debug.print(
         \\Usage: mobile-robot [--serial PATH] [--telemetry HOST:PORT]
+        \\       [--camera PATH] [--preview-dest HOST:PORT] [--width N] [--height N] [--stdin]
         \\       mobile-robot control HOST:PORT start|stop|restart|status
         \\       mobile-robot control HOST:PORT point X Y
+        \\       mobile-robot control HOST:PORT object CLASS_ID
         \\
     , .{});
 }
