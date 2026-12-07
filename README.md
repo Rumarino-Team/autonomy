@@ -46,16 +46,3 @@ zig build run -Dsimulator
 zig build run -Dsimulator -- --headless
 zig build test -Dsimulator
 ```
-
-
-
-
-## Stonefish (Legacy Simulator)
-
-Run from the **repo root**.
-
-```sh
-git submodule update --init vendor/stonefish
-zig build -Dstonefish
-./zig-out/bin/src_3
-```

@@ -3,7 +3,10 @@ const rl = @import("raylib");
 const IO = @import("IoInterface.zig");
 const drivers = @import("LinuxDrivers.zig");
 const runtime = @import("runtime.zig");
+const C = @import("Context.zig");
 const Visualizer = @import("Visualizer.zig");
+
+const Protocol = runtime.Protocol;
 
 pub fn main(init: std.process.Init) !void {
     const allocator = init.arena.allocator();
@@ -25,21 +28,13 @@ pub fn main(init: std.process.Init) !void {
     var viewer = try Visualizer.init(false);
     defer viewer.deinit();
 
-    var channels: ?Channels = null;
-    if (host) |ip| channels = try Channels.open(init.io, ip);
-    defer if (channels) |*open| open.close(init.io);
-    var control_endpoint: runtime.PeerControlEndpoint = undefined;
-    var mission_endpoint: runtime.PeerMissionEndpoint = undefined;
-    var perception_endpoint: runtime.PerceptionEndpoint = undefined;
-    if (channels) |*open| {
-        control_endpoint = .init(IO.AnyChannel.init(&open.control));
-        mission_endpoint = .init(IO.AnyChannel.init(&open.mission));
-        perception_endpoint = .init(IO.AnyChannel.init(&open.perception));
-    }
+    const peers = if (host) |ip| try runtime.Peers.open(init.io, ip, .viewer) else null;
+    defer if (peers) |*open| open.close(init.io);
+    var buffers: Buffers = .{};
 
-    var control_view = std.mem.zeroes(runtime.PublishedControl);
-    var mission_view = std.mem.zeroes(runtime.PublishedMission);
-    var perception_view = std.mem.zeroes(runtime.PerceptionContext);
+    var control_view = std.mem.zeroes(C.ControlContext);
+    var mission_view = std.mem.zeroes(C.MissionContext);
+    var perception_view = std.mem.zeroes(C.PerceptionContext);
     var have_control = false;
     var have_mission = false;
     var have_perception = false;
@@ -47,78 +42,49 @@ pub fn main(init: std.process.Init) !void {
     var send_error = false;
 
     while (!Visualizer.shouldClose()) {
-        if (channels != null) {
-            if (drain(&control_endpoint, init.io, &control_view)) |got| {
+        if (peers) |*open| {
+            if (drain(init.io, &open.control, runtime.ControlPublish, &control_view, &buffers.control_rx)) |got| {
                 if (got) {
                     have_control = true;
                     last_rx = rl.getTime();
                 }
             } else |_| send_error = true;
-            if (drain(&mission_endpoint, init.io, &mission_view)) |got| {
+            if (drain(init.io, &open.mission, runtime.MissionPublish, &mission_view, &buffers.mission_rx)) |got| {
                 if (got) have_mission = true;
             } else |_| send_error = true;
-            if (drain(&perception_endpoint, init.io, &perception_view)) |got| {
+            if (drain(init.io, &open.perception, runtime.Perception, &perception_view, &buffers.perception_rx)) |got| {
                 if (got) have_perception = true;
             } else |_| send_error = true;
         }
         const live = have_control and last_rx >= 0 and rl.getTime() - last_rx < 1.0;
-        const command = try viewer.tick(picture(&control_view, &mission_view, &perception_view, have_mission, have_perception, live, send_error), null);
+        const picture = Visualizer.Picture.fromContexts(
+            &control_view,
+            if (have_mission) &mission_view else null,
+            if (have_perception) &perception_view else null,
+            live,
+            send_error,
+        );
+        const command = try viewer.tick(picture, null);
         send_error = false;
-        if (channels != null and live) {
-            sendControl(&control_endpoint, init.io, control_view, command) catch {
+        if (peers) |*open| if (live) {
+            sendControl(&open.control, &buffers.control_tx, &control_view, command) catch {
                 send_error = true;
             };
-            sendMission(&mission_endpoint, init.io, mission_view, command) catch {
+            sendMission(&open.mission, &buffers.mission_tx, &mission_view, command) catch {
                 send_error = true;
             };
-        }
+        };
     }
 }
 
-fn picture(
-    control: *const runtime.PublishedControl,
-    mission: *const runtime.PublishedMission,
-    perception: *const runtime.PerceptionContext,
-    have_mission: bool,
-    have_perception: bool,
-    live: bool,
-    send_error: bool,
-) Visualizer.Picture {
-    const thrusters: usize = @min(control.tam_len, control.thrusters.len);
-    const objects: usize = if (have_perception) @min(perception.seen_objects_len, perception.persistent_objects_array.len) else 0;
-    const boxes: usize = if (have_perception) @min(perception.seen_objects2d_len, perception.persistent_2d_objects_array.len) else 0;
-    const goals: usize = if (have_mission) @min(mission.goals_len, mission.goals.len) else 0;
-    const step_len: usize = if (have_mission) @min(mission.step_len, mission.step_text.len) else 0;
-    return .{
-        .live = live,
-        .pose = control.camera_pose,
-        .position_ok = control.position_ok,
-        .attitude_ok = control.attitude_ok,
-        .depth = control.depth,
-        .depth_ok = control.depth_ok,
-        .step = mission.step_text[0..step_len],
-        .force_error = control.force_error,
-        .target_orientation = control.target_orientation,
-        .thrusters = control.thrusters[0..thrusters],
-        .commanded_thrusters = control.commanded_thrusters[0..thrusters],
-        .tam_len = control.tam_len,
-        .goals = mission.goals[0..goals],
-        .objects = perception.persistent_objects_array[0..objects],
-        .boxes = perception.persistent_2d_objects_array[0..boxes],
-        .mission_id = if (have_mission) mission.mission_id else .teleop,
-        .odometry = control.odometry,
-        .send_error = send_error,
-    };
-}
-
 fn sendControl(
-    endpoint: *runtime.PeerControlEndpoint,
-    io: std.Io,
-    published: runtime.PublishedControl,
+    peer: *const drivers.UdpPeer,
+    buffer: []u8,
+    published: *const C.ControlContext,
     command: Visualizer.Command,
 ) !void {
     if (command.translation == null and !command.clear_translation and command.orientation == null and command.odometry == null and command.commanded_thrusters == null) return;
-    var outgoing = std.mem.zeroes(runtime.ControlContext);
+    var outgoing = std.mem.zeroes(C.ControlContext);
     outgoing.target_position = published.target_position;
     outgoing.target_orientation = command.orientation orelse published.target_orientation;
     outgoing.translation = if (command.clear_translation) null else command.translation orelse published.translation;
@@ -127,55 +93,33 @@ fn sendControl(
     outgoing.desired_2d_object_height = published.desired_2d_object_height;
     outgoing.odometry = command.odometry orelse published.odometry;
     outgoing.commanded_thrusters = command.commanded_thrusters orelse published.commanded_thrusters;
-    try endpoint.send(io, &outgoing);
+    try drivers.udpSend(peer.socket, &peer.destination, Protocol, runtime.ControlCommand, &outgoing, buffer);
 }
 
 fn sendMission(
-    endpoint: *runtime.PeerMissionEndpoint,
-    io: std.Io,
-    published: runtime.PublishedMission,
+    peer: *const drivers.UdpPeer,
+    buffer: []u8,
+    published: *const C.MissionContext,
     command: Visualizer.Command,
 ) !void {
     if (command.mission_id == null and command.request == null) return;
-    var outgoing = std.mem.zeroes(runtime.MissionContext);
+    var outgoing = std.mem.zeroes(C.MissionContext);
     outgoing.mission_id = command.mission_id orelse published.mission_id;
     outgoing.request = command.request orelse published.request;
     if (command.request == null) outgoing.request.pending = false;
-    try endpoint.send(io, &outgoing);
+    try drivers.udpSend(peer.socket, &peer.destination, Protocol, runtime.MissionCommand, &outgoing, buffer);
 }
 
-fn drain(endpoint: anytype, io: std.Io, destination: anytype) !bool {
+fn drain(io: std.Io, peer: *const drivers.UdpPeer, comptime S: type, destination: *S.Data, buffer: []u8) !bool {
     var got = false;
-    while (try endpoint.receiveInto(io, destination)) got = true;
+    while (try drivers.udpReceive(io, peer.socket, &peer.destination, Protocol, S, destination, buffer)) got = true;
     return got;
 }
 
-const Channels = struct {
-    control: IO.UdpChannel,
-    mission: IO.UdpChannel,
-    perception: IO.UdpChannel,
-
-    fn open(io: std.Io, host: []const u8) !Channels {
-        return .{
-            .control = try drivers.udpOpen(io, unspecified(runtime.PeerPorts.viewer_control), try address(host, runtime.PeerPorts.control)),
-            .mission = try drivers.udpOpen(io, unspecified(runtime.PeerPorts.viewer_mission), try address(host, runtime.PeerPorts.mission)),
-            .perception = try drivers.udpOpen(io, unspecified(runtime.PeerPorts.viewer_perception), try address(host, runtime.PeerPorts.perception)),
-        };
-    }
-
-    fn close(self: *Channels, io: std.Io) void {
-        self.control.socket.close(io);
-        self.mission.socket.close(io);
-        self.perception.socket.close(io);
-    }
+const Buffers = struct {
+    control_rx: [IO.packetSize(Protocol, runtime.ControlPublish)]u8 = undefined,
+    mission_rx: [IO.packetSize(Protocol, runtime.MissionPublish)]u8 = undefined,
+    perception_rx: [IO.packetSize(Protocol, runtime.Perception)]u8 = undefined,
+    control_tx: [drivers.udpBufferSize(Protocol, runtime.ControlCommand)]u8 = undefined,
+    mission_tx: [drivers.udpBufferSize(Protocol, runtime.MissionCommand)]u8 = undefined,
 };
-
-fn unspecified(port: u16) std.Io.net.IpAddress {
-    return .{ .ip4 = .unspecified(port) };
-}
-
-fn address(host: []const u8, port: u16) !std.Io.net.IpAddress {
-    var buffer: [128]u8 = undefined;
-    const text = std.fmt.bufPrint(&buffer, "{s}:{d}", .{ host, port }) catch return error.InvalidHostAddress;
-    return std.Io.net.IpAddress.parseLiteral(text) catch error.InvalidHostAddress;
-}

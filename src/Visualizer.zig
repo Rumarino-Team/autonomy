@@ -1,7 +1,7 @@
 const std = @import("std");
 const rl = @import("raylib");
 const ui = @import("visualizer/ui.zig");
-const runtime = @import("runtime.zig");
+const C = @import("Context.zig");
 const math = @import("math.zig");
 const bc = @import("BodyControl.zig");
 const Auv = @import("Auv.zig");
@@ -40,11 +40,11 @@ pub const Picture = struct {
     thrusters: []const f64 = &.{},
     commanded_thrusters: []const f64 = &.{},
     tam_len: u8 = 0,
-    goals: []const runtime.Goal = &.{},
+    goals: []const C.Goal = &.{},
     objects: []const Auv.Object = &.{},
     boxes: []const Auv.Object2d = &.{},
-    mission_id: runtime.MissionId = .teleop,
-    odometry: runtime.OdometryPid = .{
+    mission_id: C.MissionId = .teleop,
+    odometry: C.OdometryPid = .{
         .rotation_gate = 0,
         .kp = @splat(0),
         .ki = @splat(0),
@@ -52,15 +52,39 @@ pub const Picture = struct {
     },
     video: Video = .{},
     send_error: bool = false,
+
+    pub fn fromContexts(control: *const C.ControlContext, mission: ?*const C.MissionContext, perception: ?*const C.PerceptionContext, live: bool, send_error: bool) Picture {
+        const thrusters = @min(control.tam_len, control.thrusters.len);
+        return .{
+            .live = live,
+            .pose = control.camera_pose,
+            .position_ok = control.position_ok,
+            .attitude_ok = control.attitude_ok,
+            .depth = control.depth,
+            .depth_ok = control.depth_ok,
+            .step = if (mission) |m| m.step() else "",
+            .force_error = control.force_error,
+            .target_orientation = control.target_orientation,
+            .thrusters = control.thrusters[0..thrusters],
+            .commanded_thrusters = control.commanded_thrusters[0..thrusters],
+            .tam_len = control.tam_len,
+            .goals = if (mission) |m| m.goals[0..@min(m.goals_len, m.goals.len)] else &.{},
+            .objects = if (perception) |p| p.persistent_objects_array[0..@min(p.seen_objects_len, p.persistent_objects_array.len)] else &.{},
+            .boxes = if (perception) |p| p.persistent_2d_objects_array[0..@min(p.seen_objects2d_len, p.persistent_2d_objects_array.len)] else &.{},
+            .mission_id = if (mission) |m| m.mission_id else .teleop,
+            .odometry = control.odometry,
+            .send_error = send_error,
+        };
+    }
 };
 
 pub const Command = struct {
-    mission_id: ?runtime.MissionId = null,
-    request: ?runtime.MissionRequest = null,
+    mission_id: ?C.MissionId = null,
+    request: ?C.MissionRequest = null,
     translation: ?math.Vector3f = null,
     clear_translation: bool = false,
     orientation: ?math.Quaternionf = null,
-    odometry: ?runtime.OdometryPid = null,
+    odometry: ?C.OdometryPid = null,
     commanded_thrusters: ?[8]f64 = null,
 };
 
@@ -76,17 +100,17 @@ translation: math.Vector3f = @splat(0),
 orientation: math.Quaternionf = .{ 0, 0, 0, 1 },
 last_teleop: f64 = -1,
 mission_target_initialized: bool = false,
-mission_kind: runtime.MissionKind = .point,
-mission_maneuver: runtime.MissionManeuver = .move,
+mission_kind: C.MissionKind = .point,
+mission_maneuver: C.MissionManeuver = .move,
 mission_position: math.Vector3f = @splat(0),
 mission_look_direction: math.Vector3f = .{ 0, 1, 0 },
 mission_look_yaw: f32 = 0,
 mission_look_pitch: f32 = 0,
 mission_object_class: u8 = 0,
 command_mission: bool = false,
-chosen_mission: runtime.MissionId = .teleop,
+chosen_mission: C.MissionId = .teleop,
 follow_mission: bool = true,
-pending_mission: ?runtime.MissionId = null,
+pending_mission: ?C.MissionId = null,
 dropdown_open: bool = false,
 font_percent: u8 = ui.default_font_percent,
 mission_sent: bool = false,
@@ -96,7 +120,7 @@ last_tune_adjust: f64 = -1,
 pid_drag: ?usize = null,
 direct_thruster_drag: ?usize = null,
 last_thruster_adjust: f64 = -1,
-odometry: runtime.OdometryPid = .{
+odometry: C.OdometryPid = .{
     .rotation_gate = 0,
     .kp = @splat(0),
     .ki = @splat(0),
@@ -171,10 +195,10 @@ pub fn tick(self: *Self, picture: Picture, scene_draw: ?SceneDraw) !Command {
         if (rl.checkCollisionPointRec(mouse, layout.fontButton(false))) self.font_percent = ui.adjustFontPercent(self.font_percent, -5);
         if (rl.checkCollisionPointRec(mouse, layout.fontButton(true))) self.font_percent = ui.adjustFontPercent(self.font_percent, 5);
         if (self.dropdown_open) {
-            const modes = @typeInfo(runtime.MissionId).@"enum".field_names;
+            const modes = @typeInfo(C.MissionId).@"enum".field_names;
             for (0..modes.len) |i| {
                 if (rl.checkCollisionPointRec(mouse, layout.dropdownOption(i))) {
-                    self.chosen_mission = @enumFromInt(i);
+                    self.chosen_mission = @fromBackingInt(@intCast(i));
                     self.follow_mission = false;
                     break;
                 }
@@ -216,7 +240,7 @@ pub fn tick(self: *Self, picture: Picture, scene_draw: ?SceneDraw) !Command {
             command.clear_translation = true;
             self.translation = @splat(0);
         }
-        const next: runtime.MissionId = if (self.command_mission) .teleop else .mission_control;
+        const next: C.MissionId = if (self.command_mission) .teleop else .mission_control;
         self.command_mission = next == .mission_control;
         self.chosen_mission = next;
         self.pending_mission = next;
@@ -505,7 +529,7 @@ fn drawScene(self: *Self, picture: Picture, scene_draw: ?SceneDraw) void {
     rl.beginDrawing();
 }
 
-fn readGain(odometry: runtime.OdometryPid, index: usize) f64 {
+fn readGain(odometry: C.OdometryPid, index: usize) f64 {
     const values: [6]f64 = switch (index / 6) {
         0 => odometry.kp,
         1 => odometry.ki,
@@ -514,7 +538,7 @@ fn readGain(odometry: runtime.OdometryPid, index: usize) f64 {
     return values[index % 6];
 }
 
-fn writeGain(odometry: *runtime.OdometryPid, index: usize, value: f64) void {
+fn writeGain(odometry: *C.OdometryPid, index: usize, value: f64) void {
     const slot = switch (index / 6) {
         0 => &odometry.kp,
         1 => &odometry.ki,
@@ -525,7 +549,7 @@ fn writeGain(odometry: *runtime.OdometryPid, index: usize, value: f64) void {
     slot.* = values;
 }
 
-fn gainsOf(odometry: runtime.OdometryPid) [18]f64 {
+fn gainsOf(odometry: C.OdometryPid) [18]f64 {
     var out: [18]f64 = undefined;
     const kp: [6]f64 = odometry.kp;
     const ki: [6]f64 = odometry.ki;

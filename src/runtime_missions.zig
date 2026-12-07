@@ -3,6 +3,7 @@ const math = @import("math.zig");
 const bc = @import("BodyControl.zig");
 const Auv = @import("Auv.zig");
 const runtime = @import("runtime.zig");
+const C = @import("Context.zig");
 
 pub const RobotId = enum { hydrus, proteus };
 
@@ -26,14 +27,14 @@ const proteus_tam = [_]math.Vector6f{
     .{ 0.0, 0.0, -1.0, -1.0, -1.0, 0.0 },
 };
 
-const hydrus_odometry = runtime.OdometryPid{
+const hydrus_odometry = C.OdometryPid{
     .rotation_gate = 0.292699081688714,
     .kp = .{ 1.0, 0.7, 1.1, 3.0, 6.0, 8.0 },
     .ki = .{ 0.0, 0.0, 0.4, 1.0, 1.0, 0.0 },
     .kd = .{ 0.3, 0.3, 0.35, 3.3, 6.2, 8.0 },
 };
 
-const proteus_odometry = runtime.OdometryPid{
+const proteus_odometry = C.OdometryPid{
     .rotation_gate = 0.392699081688714,
     .kp = .{ 1.0, 1.0, 2.2, 2.4, 2.4, 2.0 },
     .ki = .{ 0.0, 0.0, 0.05, 0.05, 0.05, 0.0 },
@@ -72,13 +73,12 @@ fn baseline(state: *runtime.State) void {
     control.goal_dist_threshold = 1;
     control.thrustor_saturate = 5;
     control.ibvs_center_deadband = 0.05;
-    control.ibvs_target_height = 0.9;
     control.desired_2d_object_height = 0.9;
     control.ibvs_interaction_cols = 3;
 }
 
 fn writeTam(state: *runtime.State, rows: []const math.Vector6f) void {
-    var tam: [8]math.Vector6f = @splat(@splat(0));
+    var tam: [C.thruster_count]math.Vector6f = @splat(@splat(0));
     for (rows, 0..) |row, index| tam[index] = row;
     state.context.control.tam = tam;
     state.context.control.tam_len = @intCast(rows.len);
@@ -99,7 +99,6 @@ fn proteus(state: *runtime.State) void {
     const control = &state.context.control;
     control.rotation_limit = .{ 0.3, 0, 100 };
     control.odometry = proteus_odometry;
-    control.ibvs_target_height = 0.35;
     control.desired_2d_object_height = 0.35;
     control.ibvs_interaction = proteus_interaction;
     writeTam(state, &proteus_tam);
@@ -114,7 +113,7 @@ fn rowIsZero(row: math.Vector6f) bool {
 fn assertRobot(
     comptime name: []const u8,
     comptime tam: []const math.Vector6f,
-    comptime odometry: runtime.OdometryPid,
+    comptime odometry: C.OdometryPid,
     comptime interaction: [6][3]f64,
     comptime rotation_limit: math.Vector3f,
     comptime camera_forward: math.Vector3f,
@@ -192,14 +191,25 @@ fn track(state: *runtime.State, position: bool, orientation: bool) void {
 }
 
 fn resetQueue(state: *runtime.State) void {
-    state.context.mission.queue = .initBuffer(&state.context.mission.goal_queue_buf);
+    const mission = &state.context.mission;
+    mission.goals_len = 0;
+    @memset(&mission.goals, std.mem.zeroes(C.Goal));
 }
 
 fn pushGoal(state: *runtime.State, position: math.Vector3f, look_at: math.Vector3f) !void {
-    try state.context.mission.queue.pushBackBounded(.{
-        .position = position,
-        .look_at = look_at,
-    });
+    const mission = &state.context.mission;
+    if (mission.goals_len >= mission.goals.len) return error.OutOfMemory;
+    mission.goals[mission.goals_len] = .{ .position = position, .look_at = look_at };
+    mission.goals_len += 1;
+}
+
+fn popGoal(state: *runtime.State) void {
+    const mission = &state.context.mission;
+    if (mission.goals_len == 0) return;
+    const len: usize = mission.goals_len;
+    std.mem.copyForwards(C.Goal, mission.goals[0 .. len - 1], mission.goals[1..len]);
+    mission.goals[len - 1] = std.mem.zeroes(C.Goal);
+    mission.goals_len -= 1;
 }
 
 /// Half the oriented box, measured along a horizontal unit direction.
@@ -254,12 +264,12 @@ fn lookAt(state: *runtime.State, target: math.Vector3f) void {
 fn hold(state: *runtime.State) !void {
     track(state, true, true);
     state.context.control.translation = null;
-    while (state.context.mission.queue.len != 0) {
-        const goal = state.context.mission.queue.front().?;
+    while (state.context.mission.goals_len != 0) {
+        const goal = state.context.mission.goals[0];
         state.context.control.target_position = goal.position;
         lookAt(state, goal.look_at);
         try runtime.tick(state);
-        if (reached(state, goal.position)) _ = state.context.mission.queue.popFront();
+        if (reached(state, goal.position)) popGoal(state);
     }
 }
 
@@ -318,36 +328,36 @@ pub fn teleopMission(state: *runtime.State) !void {
 }
 
 pub fn thrusterControl(state: *runtime.State) !void {
-    state.context.mission.step = "direct_thruster_control";
+    state.context.mission.setStep("direct_thruster_control");
     while (true) try runtime.tick(state);
 }
 
 pub fn missionControl(state: *runtime.State) !void {
     while (true) {
-        state.context.mission.step = "waiting_for_mission_command";
+        state.context.mission.setStep("waiting_for_mission_command");
         try runtime.tick(state);
         if (!state.context.mission.request.pending) continue;
         const command = state.context.mission.request;
         state.context.mission.request.pending = false;
         switch (command.kind) {
             .point => {
-                state.context.mission.step = "move_to_point";
+                state.context.mission.setStep("move_to_point");
                 try point(state, command.position, command.look_direction);
             },
             .object => {
-                state.context.mission.step = "find_object";
+                state.context.mission.setStep("find_object");
                 const object = try find(state, command.object_class);
                 switch (command.maneuver) {
                     .move => {
-                        state.context.mission.step = "move_to_object";
+                        state.context.mission.setStep("move_to_object");
                         try moveTo(state, object);
                     },
                     .pass => {
-                        state.context.mission.step = "pass_object";
+                        state.context.mission.setStep("pass_object");
                         try pass(state, object);
                     },
                     .circle => {
-                        state.context.mission.step = "circle_object";
+                        state.context.mission.setStep("circle_object");
                         try circle(state, object);
                     },
                 }
@@ -357,34 +367,34 @@ pub fn missionControl(state: *runtime.State) !void {
 }
 
 pub fn cocoMission(state: *runtime.State) !void {
-    state.context.mission.step = "find_person";
+    state.context.mission.setStep("find_person");
     const person = try find(state, @intCast(Auv.c.AUV_COCO_PERSON));
-    state.context.mission.step = "pass_person";
+    state.context.mission.setStep("pass_person");
     try pass(state, person);
 
-    state.context.mission.step = "find_bottle";
+    state.context.mission.setStep("find_bottle");
     const bottle = try find(state, @intCast(Auv.c.AUV_COCO_BOTTLE));
-    state.context.mission.step = "circle_bottle";
+    state.context.mission.setStep("circle_bottle");
     try circle(state, bottle);
 }
 
 pub fn robosubMission(state: *runtime.State) !void {
-    state.context.mission.step = "find_gate";
-    std.log.info("{s}", .{state.context.mission.step});
+    state.context.mission.setStep("find_gate");
+    std.log.info("{s}", .{state.context.mission.step()});
     const opening = try find(state, @intCast(Auv.c.AUV_ROBOSUB_GATE_OPENING));
-    state.context.mission.step = "pass_gate";
-    std.log.info("{s}", .{state.context.mission.step});
+    state.context.mission.setStep("pass_gate");
+    std.log.info("{s}", .{state.context.mission.step()});
     try pass(state, opening);
 
-    state.context.mission.step = "find_marker";
-    std.log.info("{s}", .{state.context.mission.step});
+    state.context.mission.setStep("find_marker");
+    std.log.info("{s}", .{state.context.mission.step()});
     const marker = try find(state, @intCast(Auv.c.AUV_ROBOSUB_MARKER));
-    state.context.mission.step = "circle_marker";
-    std.log.info("{s}", .{state.context.mission.step});
+    state.context.mission.setStep("circle_marker");
+    std.log.info("{s}", .{state.context.mission.step()});
     try circle(state, marker);
 
-    state.context.mission.step = "pass_gate";
-    std.log.info("{s}", .{state.context.mission.step});
+    state.context.mission.setStep("pass_gate");
+    std.log.info("{s}", .{state.context.mission.step()});
     try pass(state, opening);
     std.log.info("robosub complete", .{});
 }
@@ -413,4 +423,34 @@ test "find returns an object already in the perception array" {
     try std.testing.expectEqual(@as(u8, 3), found.cls);
     try std.testing.expectEqual(@as(u32, 9), found.id);
     try std.testing.expectEqual(&state.context.perception.persistent_objects_array[1], found);
+}
+
+test "goal queue keeps remaining goals in front and zeroes the rest" {
+    var state = runtime.init(std.testing.io);
+    try pushGoal(&state, .{ 1, 0, 0 }, .{ 0, 0, 0 });
+    try pushGoal(&state, .{ 2, 0, 0 }, .{ 0, 0, 0 });
+    try pushGoal(&state, .{ 3, 0, 0 }, .{ 0, 0, 0 });
+    popGoal(&state);
+
+    const mission = &state.context.mission;
+    try std.testing.expectEqual(@as(u8, 2), mission.goals_len);
+    try std.testing.expectEqual(@as(f64, 2), mission.goals[0].position[0]);
+    try std.testing.expectEqual(@as(f64, 3), mission.goals[1].position[0]);
+    try std.testing.expectEqual(std.mem.zeroes(C.Goal), mission.goals[2]);
+
+    resetQueue(&state);
+    try std.testing.expectEqual(@as(u8, 0), mission.goals_len);
+    try std.testing.expectEqual(std.mem.zeroes(C.Goal), mission.goals[0]);
+}
+
+test "setStep truncates and zero-fills the published text" {
+    var state = runtime.init(std.testing.io);
+    const mission = &state.context.mission;
+    mission.setStep("waiting_for_mission_command");
+    mission.setStep("pass");
+    try std.testing.expectEqualStrings("pass", mission.step());
+    try std.testing.expectEqual(@as(u8, 0), mission.step_text[4]);
+    const long: [C.step_text_len + 10]u8 = @splat('x');
+    mission.setStep(&long);
+    try std.testing.expectEqual(@as(usize, C.step_text_len), mission.step().len);
 }

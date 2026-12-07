@@ -1,7 +1,7 @@
 const std = @import("std");
 const rl = @import("raylib");
 const Auv = @import("../Auv.zig");
-const runtime = @import("../runtime.zig");
+const C = @import("../Context.zig");
 
 pub const Status = enum { disabled, connecting, live, ready, stale, unavailable };
 pub const Rect = rl.Rectangle;
@@ -197,16 +197,16 @@ pub const Data = struct {
     video_w: i32,
     video_h: i32,
     scene: rl.RenderTexture2D,
-    chosen_mission: runtime.MissionId,
-    active_mission: runtime.MissionId,
+    chosen_mission: C.MissionId,
+    active_mission: C.MissionId,
     dropdown_open: bool,
     mission_pending: bool,
     control_ready: bool,
     send_error: bool,
     command_mission: bool,
     direct_thrusters: bool,
-    mission_kind: runtime.MissionKind,
-    mission_maneuver: runtime.MissionManeuver,
+    mission_kind: C.MissionKind,
+    mission_maneuver: C.MissionManeuver,
     mission_position: [3]f64,
     mission_look: [3]f64,
     mission_class: u8,
@@ -231,7 +231,7 @@ pub const Data = struct {
     boxes: []const Auv.Object2d,
 };
 
-fn runtimeName(mission_id: runtime.MissionId) [:0]const u8 {
+fn runtimeName(mission_id: C.MissionId) [:0]const u8 {
     return switch (mission_id) {
         .prequalify_coco => "Coco",
         .prequalify_robosub => "RoboSub PQ",
@@ -317,8 +317,8 @@ fn statePanel(d: Data, p: Rect) void {
         text(d.font, "Telemetry unavailable", p.x + 10, p.y + 40, 12, amber);
         return;
     }
-    var buf: [runtime.step_text_len + 1]u8 = undefined;
-    const n = @min(d.step.len, runtime.step_text_len);
+    var buf: [C.step_text_len + 1]u8 = undefined;
+    const n = @min(d.step.len, C.step_text_len);
     @memcpy(buf[0..n], d.step[0..n]);
     buf[n] = 0;
     text(d.font, "DEPTH", p.x + 10, p.y + 36, 10, muted);
@@ -444,9 +444,9 @@ fn dashboard(d: Data) void {
     text(d.font, if (d.live) rl.textFormat("Selected %s / %s   Requested %.2f", .{ groups[d.tune_selection / 6].ptr, axis_names[d.tune_selection % 6].ptr, d.requested[d.tune_selection] }) else "Requested gains unavailable", g.x + 12, footer_y, 10, white);
     text(d.font, if (d.live) rl.textFormat("Observed %.2f  |  receipt unconfirmed  |  Runtime: direct control", .{d.observed[d.tune_selection]}) else "Telemetry unavailable; tuning disabled", g.x + 12, footer_y + 18, 10, muted);
     if (d.dropdown_open) {
-        const modes = @typeInfo(runtime.MissionId).@"enum".field_names;
+        const modes = @typeInfo(C.MissionId).@"enum".field_names;
         for (modes, 0..) |_, i| {
-            const mode: runtime.MissionId = @enumFromInt(i);
+            const mode: C.MissionId = @enumFromInt(i);
             button(d.font, l.dropdownOption(i), runtimeName(mode), d.chosen_mission == mode);
         }
     }

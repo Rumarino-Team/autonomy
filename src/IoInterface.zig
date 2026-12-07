@@ -1,25 +1,4 @@
-//! Portable device and typed endpoint infrastructure, targeting Zig 0.16/0.17 std.Io.
-//! No allocation, runtime reflection, message wrappers, codec selection or scalar casts.
-//! One canonical binary format: declaration order, little endian, no native padding.
-//! Channel contract: send accepts an entire packet or fails without accepting it;
-//! successful return permits immediate reuse of the caller's buffer. receive returns
-//! one whole packet or null. Streams must reassemble packets before returning them.
 const std = @import("std");
-
-pub const Access = enum { controllable, runtime, private };
-pub const Selection = union(enum) {
-    all,
-    published,
-    controllable,
-    runtime,
-    fields: []const []const u8,
-};
-pub const MessageConfig = struct {
-    Data: type,
-    selection: Selection = .all,
-};
-pub const Direction = enum { tx, rx };
-
 const StructField = struct {
     name: [:0]const u8,
     type: type,
@@ -39,81 +18,46 @@ fn structFields(comptime T: type) [@typeInfo(T).@"struct".field_names.len]Struct
     return out;
 }
 
-fn unsignedBits(comptime bits: u16) type {
-    return switch (bits) {
-        16 => u16,
-        32 => u32,
-        64 => u64,
-        128 => u128,
-        else => @compileError("Unsupported float width"),
-    };
+// null selects all fields of a plain struct, or all non-private tagged
+// fields of an annotated struct. An explicit enum value selects exactly that tag.
+fn participates(comptime T: type, comptime group: anytype, comptime name: []const u8) bool {
+    if (comptime !@hasDecl(T, "io")) return true;
+    if (comptime !@hasField(@TypeOf(T.io), name)) return false;
+    const tag = @field(T.io, name);
+    if (comptime std.mem.eql(u8, @tagName(tag), "private")) return false;
+    if (comptime @TypeOf(group) == @TypeOf(null)) return true;
+    return tag == group;
 }
 
-fn accessOf(comptime T: type, comptime name: []const u8) Access {
-    if (comptime @hasDecl(T, "io")) {
-        if (comptime @hasField(@TypeOf(T.io), name)) return @field(T.io, name);
-    }
-    return .private;
-}
-fn selected(comptime cfg: MessageConfig, comptime name: []const u8) bool {
-    const a = accessOf(cfg.Data, name);
-    return switch (cfg.selection) {
-        .all => true,
-        .published => a != .private,
-        .controllable => a == .controllable,
-        .runtime => a == .runtime,
-        .fields => |names| blk: {
-            for (names) |n| if (std.mem.eql(u8, n, name)) break :blk true;
-            break :blk false;
-        },
-    };
-}
-fn checkConfig(comptime cfg: MessageConfig, comptime direction: Direction) void {
-    const T = cfg.Data;
-    if (@typeInfo(T) != .@"struct") @compileError("Endpoint data must be a struct");
-    const annotated = @hasDecl(T, "io");
-    if (annotated) {
-        for (structFields(@TypeOf(T.io))) |f| {
+fn checkSelection(comptime T: type, comptime group: anytype) void {
+    if (@typeInfo(T) != .@"struct") @compileError("Schema requires a struct");
+    if (@typeInfo(T).@"struct".layout == .@"packed") @compileError("Packed structs are not supported");
+    if (@hasDecl(T, "io")) {
+        const M = @TypeOf(T.io);
+        if (@typeInfo(M) != .@"struct") @compileError("io must be a struct of enum tags");
+        const metadata = structFields(M);
+        if (metadata.len == 0) @compileError("Empty io metadata; remove it or tag a field");
+        const Tag = metadata[0].type;
+        if (@typeInfo(Tag) != .@"enum") @compileError("io metadata must use enum values");
+        for (metadata) |f| {
             if (!@hasField(T, f.name)) @compileError("Unknown io field: " ++ f.name);
-            if (f.type != Access) @compileError("io metadata must use Access");
+            if (f.type != Tag) @compileError("All io tags must use the same enum type");
         }
-        if (cfg.selection == .all) @compileError("Annotated contexts require an explicit selection");
-    }
-    if (cfg.selection == .fields) {
-        const names = cfg.selection.fields;
-        for (names, 0..) |name, i| {
-            if (!@hasField(T, name)) @compileError("Unknown selected field: " ++ name);
-            for (names[0..i]) |previous| {
-                if (std.mem.eql(u8, name, previous)) @compileError("Duplicate field: " ++ name);
-            }
+        if (@TypeOf(group) != @TypeOf(null)) {
+            if (@TypeOf(group) != Tag) @compileError("Schema group must be an io enum value");
+            if (std.mem.eql(u8, @tagName(group), "private")) @compileError("Private fields cannot be transmitted");
         }
-    }
-    for (structFields(T)) |f| {
-        if (!selected(cfg, f.name)) continue;
-        if (f.is_comptime) @compileError("Cannot transmit comptime field: " ++ f.name);
-        if (annotated) {
-            const a = accessOf(T, f.name);
-            if (a == .private) @compileError("Cannot expose private field: " ++ f.name);
-            if (direction == .rx) {
-                // Runtime input is an explicit device binding (e.g. IMU input).
-                // Ordinary control endpoints may only write controllable fields.
-                if (cfg.selection == .runtime) {
-                    if (a != .runtime) @compileError("Invalid runtime input");
-                } else if (a != .controllable) {
-                    @compileError("Receive selection includes read-only field: " ++ f.name);
-                }
-            }
-        }
-        _ = Binary.size(f.type);
+    } else if (@TypeOf(group) != @TypeOf(null)) {
+        @compileError("Use null for a struct without io metadata");
     }
 }
 
-/// Fixed-size binary encoding. Optional values reserve their full payload size;
+/// Internal fixed-size binary encoding. Optional values reserve their full payload size;
 /// null uses a zero tag and zero-filled payload. Pointers, slices, untagged unions,
-/// and target-dependent integer types are not transmitted. Use bounded arrays
-/// plus an explicit length for variable data. Use device buffer handles for images.
-pub const Binary = struct {
-    pub fn size(comptime T: type) usize {
+/// packed structs and target-dependent integer types are not transmitted. Use bounded
+/// arrays plus an explicit length for variable data. Use device buffer handles for images.
+const Binary = struct {
+    fn size(comptime T: type) usize {
         return switch (@typeInfo(T)) {
             .int => blk: {
                 if (T == usize or T == isize) @compileError("Use a fixed-width integer");
@@ -122,8 +66,7 @@ pub const Binary = struct {
                 break :blk @bitSizeOf(T) / 8;
             },
             .float => blk: {
-                if (T != f16 and T != f32 and T != f64 and T != f128)
-                    @compileError("Unsupported floating-point width");
+                if (T != f32 and T != f64) @compileError("Only f32 and f64 are supported");
                 break :blk @bitSizeOf(T) / 8;
             },
             .bool => 1,
@@ -131,7 +74,8 @@ pub const Binary = struct {
             .array => |a| a.len * size(a.child),
             .vector => |v| v.len * size(v.child),
             .optional => |o| 1 + size(o.child),
-            .@"struct" => blk: {
+            .@"struct" => |info| blk: {
+                if (info.layout == .@"packed") @compileError("Packed structs are not supported");
                 // Nested access-controlled contexts must be projected separately.
                 if (@hasDecl(T, "io")) @compileError("Project nested annotated contexts separately");
                 comptime var n: usize = 0;
@@ -145,99 +89,115 @@ pub const Binary = struct {
         };
     }
 
-    /// Internal unchecked capacity: callers supply exactly size(T) bytes.
+    /// Scalars only. Callers supply exactly size(T) bytes.
     fn put(comptime T: type, value: T, out: []u8) void {
         switch (@typeInfo(T)) {
             .int => std.mem.writeInt(T, out[0..(comptime size(T))], value, .little),
-            .float => {
-                const U = comptime unsignedBits(@bitSizeOf(T));
-                std.mem.writeInt(U, out[0..(comptime size(T))], @bitCast(value), .little);
-            },
+            .float => std.mem.writeInt(@Int(.unsigned, @bitSizeOf(T)), out[0..(comptime size(T))], @bitCast(value), .little),
             .bool => out[0] = @intFromBool(value),
-            .@"enum" => |e| put(e.tag_type, @intFromEnum(value), out),
+            .@"enum" => |e| put(e.tag_type, @backingInt(value), out),
+            else => @compileError("Not a scalar binary type: " ++ @typeName(T)),
+        }
+    }
+
+    /// Scalars only. Rejects non-canonical bool and enum encodings.
+    fn get(comptime T: type, in: []const u8) error{InvalidEncoding}!T {
+        switch (@typeInfo(T)) {
+            .int => return std.mem.readInt(T, in[0..(comptime size(T))], .little),
+            .float => return @bitCast(std.mem.readInt(@Int(.unsigned, @bitSizeOf(T)), in[0..(comptime size(T))], .little)),
+            .bool => return switch (in[0]) {
+                0 => false,
+                1 => true,
+                else => error.InvalidEncoding,
+            },
+            .@"enum" => |e| {
+                const tag = try get(e.tag_type, in);
+                if (comptime e.mode != .exhaustive) return @fromBackingInt(@intCast(tag));
+                inline for (e.field_values) |field_value| {
+                    if (tag == field_value) return @fromBackingInt(@intCast(tag));
+                }
+                return error.InvalidEncoding;
+            },
+            else => @compileError("Not a scalar binary type: " ++ @typeName(T)),
+        }
+    }
+
+    /// Pointer-based traversal avoids aggregate temporaries.
+    fn putFrom(comptime T: type, source: *const T, out: []u8) void {
+        if (comptime memoryMatchesCanonical(T)) {
+            @memcpy(out, std.mem.asBytes(source));
+            return;
+        }
+        switch (@typeInfo(T)) {
             .array => |a| {
                 const n = comptime size(a.child);
-                for (0..a.len) |i| put(a.child, value[i], out[i*n..][0..n]);
+                for (0..a.len) |i| putFrom(a.child, &source.*[i], out[i * n ..][0..n]);
             },
             .vector => |v| {
                 const n = comptime size(v.child);
-                inline for (0..v.len) |i| put(v.child, value[i], out[i*n..][0..n]);
+                inline for (0..v.len) |i| put(v.child, source.*[i], out[i * n ..][0..n]);
             },
             .optional => |o| {
-                if (value) |v| {
+                if (source.*) |*value| {
                     out[0] = 1;
-                    put(o.child, v, out[1..]);
+                    putFrom(o.child, value, out[1..]);
                 } else @memset(out, 0);
             },
             .@"struct" => {
                 comptime var offset: usize = 0;
                 inline for (structFields(T)) |f| {
                     const n = comptime size(f.type);
-                    put(f.type, @field(value, f.name), out[offset..][0..n]);
+                    putFrom(f.type, &@field(source.*, f.name), out[offset..][0..n]);
                     offset += n;
                 }
             },
-            else => @compileError("Unsupported binary type"),
+            else => put(T, source.*, out),
         }
     }
-    fn get(comptime T: type, in: []const u8) error{InvalidEncoding}!T {
+
+    /// With null, validate without materializing values. A destination requires
+    /// already-validated, nonoverlapping bytes and permits the native copy path.
+    fn read(comptime T: type, bytes: []const u8, destination: anytype) error{InvalidEncoding}!void {
+        const writing = @TypeOf(destination) != @TypeOf(null);
+        if (comptime writing and memoryMatchesCanonical(T)) {
+            @memcpy(std.mem.asBytes(destination), bytes);
+            return;
+        }
         switch (@typeInfo(T)) {
-            .int => return std.mem.readInt(T, in[0..(comptime size(T))], .little),
-            .float => {
-                const U = comptime unsignedBits(@bitSizeOf(T));
-                return @bitCast(std.mem.readInt(U, in[0..(comptime size(T))], .little));
-            },
-            .bool => return switch (in[0]) { 0 => false, 1 => true, else => error.InvalidEncoding },
-            .@"enum" => |e| {
-                const tag = try get(e.tag_type, in);
-                if (comptime e.mode != .exhaustive) return @enumFromInt(tag);
-                inline for (e.field_values) |field_value| {
-                    if (tag == field_value) return @enumFromInt(tag);
-                }
-                return error.InvalidEncoding;
-            },
             .array => |a| {
-                var result: T = undefined;
                 const n = comptime size(a.child);
-                for (0..a.len) |i| result[i] = try get(a.child, in[i*n..][0..n]);
-                return result;
+                for (0..a.len) |i| try read(a.child, bytes[i * n ..][0..n], if (writing) &destination.*[i] else null);
             },
             .vector => |v| {
-                var result: T = undefined;
                 const n = comptime size(v.child);
-                inline for (0..v.len) |i| result[i] = try get(v.child, in[i*n..][0..n]);
-                return result;
-            },
-            .optional => |o| {
-                switch (in[0]) {
-                    0 => {
-                        for (in[1..]) |byte| if (byte != 0) return error.InvalidEncoding;
-                        return null;
-                    },
-                    1 => return try get(o.child, in[1..]),
-                    else => return error.InvalidEncoding,
+                inline for (0..v.len) |i| {
+                    if (writing) destination.*[i] = try get(v.child, bytes[i * n ..][0..n]) else try read(v.child, bytes[i * n ..][0..n], null);
                 }
             },
+            .optional => |o| switch (bytes[0]) {
+                0 => if (writing) {
+                    destination.* = null;
+                } else for (bytes[1..]) |b| if (b != 0) return error.InvalidEncoding,
+                1 => {
+                    if (writing) destination.* = @as(o.child, undefined);
+                    try read(o.child, bytes[1..], if (writing) &destination.*.? else null);
+                },
+                else => return error.InvalidEncoding,
+            },
             .@"struct" => {
-                var result: T = undefined;
                 comptime var offset: usize = 0;
                 inline for (structFields(T)) |f| {
                     const n = comptime size(f.type);
-                    @field(result, f.name) = try get(f.type, in[offset..][0..n]);
+                    try read(f.type, bytes[offset..][0..n], if (writing) &@field(destination.*, f.name) else null);
                     offset += n;
                 }
-                return result;
             },
-            else => @compileError("Unsupported binary type"),
+            else => if (writing) {
+                destination.* = try get(T, bytes);
+            } else if (T == bool or @typeInfo(T) == .@"enum") {
+                _ = try get(T, bytes);
+            },
         }
-    }
-    pub fn encode(comptime T: type, value: *const T, out: []u8) !void {
-        if (out.len != size(T)) return error.InvalidLength;
-        put(T, value.*, out);
-    }
-    pub fn decode(comptime T: type, in: []const u8) !T {
-        if (in.len != size(T)) return error.InvalidLength;
-        return get(T, in);
     }
 };
 
@@ -283,95 +243,115 @@ fn hashType(comptime T: type, seed: u64) u64 {
     }
 }
 
-/// Internal compile-time specialization. Selected fields retain declaration order.
-/// No runtime field table or offsets need to be stored. Validation checks the
-/// entire immutable input before commit; only selected fields are overwritten.
-pub fn Schema(comptime cfg: MessageConfig, comptime direction: Direction) type {
-    @setEvalBranchQuota(100000);
-    comptime checkConfig(cfg, direction);
-    const T = cfg.Data;
-    const fields = structFields(T);
-    const payload_size = comptime blk: {
-        var n: usize = 0;
-        for (fields) |f| {
-            if (selected(cfg, f.name)) n += Binary.size(f.type);
-        }
-        break :blk n;
-    };
-    const fingerprint = comptime blk: {
-        var h = hashName(14695981039346656037, "robotics-binary-v1-le");
-        for (fields) |f| {
-            if (selected(cfg, f.name)) h = hashType(f.type, hashName(h, f.name));
-        }
-        break :blk h;
-    };
-    return struct {
-        pub const Data = T;
-        pub const encoded_size = payload_size;
-        pub const hash = fingerprint;
-
-        pub fn encode(source: *const T, out: []u8) !void {
-            if (out.len != encoded_size) return error.InvalidLength;
+/// True when `T`'s in-memory bytes are exactly the canonical little-endian encoding.
+/// Rejects padding, pointers, slices, optional tags, and native endian mismatches.
+/// Only called on types that already passed Binary.size.
+fn memoryMatchesCanonical(comptime T: type) bool {
+    if (@import("builtin").cpu.arch.endian() != .little) return false;
+    return switch (@typeInfo(T)) {
+        .int, .float => @sizeOf(T) * 8 == @bitSizeOf(T),
+        .bool => false, // Do not assume canonical native bool representation.
+        .@"enum" => |e| @sizeOf(T) == @sizeOf(e.tag_type) and memoryMatchesCanonical(e.tag_type),
+        // The size check also rejects sentinel arrays.
+        .array => |a| memoryMatchesCanonical(a.child) and @sizeOf(T) == a.len * @sizeOf(a.child),
+        .vector => false, // Native vector lane layout is target dependent.
+        .@"struct" => blk: {
+            if (@hasDecl(T, "io")) break :blk false;
+            const fields = structFields(T);
             comptime var offset: usize = 0;
             inline for (fields) |f| {
-                if (comptime selected(cfg, f.name)) {
-                    const n = comptime Binary.size(f.type);
-                    Binary.put(f.type, @field(source.*, f.name), out[offset..][0..n]);
-                    offset += n;
-                }
+                if (f.is_comptime or !memoryMatchesCanonical(f.type)) break :blk false;
+                if (@offsetOf(T, f.name) != offset) break :blk false;
+                offset += @sizeOf(f.type);
+            }
+            break :blk @sizeOf(T) == offset;
+        },
+        else => false,
+    };
+}
+
+const WireField = struct { name: [:0]const u8, type: type, start: usize, end: usize };
+
+/// Generates operations on existing storage; no new payload struct or runtime object.
+pub fn Schema(comptime T: type, comptime group: anytype) type {
+    @setEvalBranchQuota(100000);
+    comptime checkSelection(T, group);
+    const layout = comptime blk: {
+        const all = structFields(T);
+        var result: struct {
+            fields: [all.len]WireField = undefined,
+            count: usize = 0,
+            size: usize = 0,
+            hash: u64 = hashName(14695981039346656037, "robotics-binary-v1-le"),
+            can_borrow: bool = true,
+        } = .{};
+        for (all) |f| {
+            if (!participates(T, group, f.name)) continue;
+            if (f.is_comptime) @compileError("Cannot transmit comptime field: " ++ f.name);
+            const end = result.size + Binary.size(f.type);
+            result.fields[result.count] = .{ .name = f.name, .type = f.type, .start = result.size, .end = end };
+            result.size = end;
+            result.count += 1;
+            result.hash = hashType(f.type, hashName(result.hash, f.name));
+            result.can_borrow = result.can_borrow and memoryMatchesCanonical(f.type);
+        }
+        if (@hasDecl(T, "io") and result.count == 0) @compileError("Schema has no participating fields");
+        break :blk result;
+    };
+    const fields = layout.fields[0..layout.count];
+    return struct {
+        pub const Data = T;
+        pub const field_count = fields.len;
+        pub const size = layout.size;
+        pub const hash = layout.hash;
+        /// False when any selected field would transmit padding or a non-canonical representation.
+        pub const can_borrow = layout.can_borrow;
+
+        pub fn encode(source: *const T, out: []u8) !void {
+            if (out.len != size) return error.InvalidLength;
+            inline for (fields) |f| {
+                Binary.putFrom(f.type, &@field(source.*, f.name), out[f.start..f.end]);
             }
         }
         /// Checks structural encoding, not physical safety or authentication.
         pub fn validate(payload: []const u8) !void {
-            if (payload.len != encoded_size) return error.InvalidLength;
-            comptime var offset: usize = 0;
-            inline for (fields) |f| {
-                if (comptime selected(cfg, f.name)) {
-                    const n = comptime Binary.size(f.type);
-                    _ = try Binary.get(f.type, payload[offset..][0..n]);
-                    offset += n;
-                }
-            }
+            if (payload.len != size) return error.InvalidLength;
+            inline for (fields) |f| try Binary.read(f.type, payload[f.start..f.end], null);
         }
         /// Precondition: validate succeeded on these same immutable bytes.
         fn commit(destination: *T, payload: []const u8) void {
-            if (comptime direction != .rx) @compileError("Cannot commit a transmit schema");
-            comptime var offset: usize = 0;
             inline for (fields) |f| {
-                if (comptime selected(cfg, f.name)) {
-                    const n = comptime Binary.size(f.type);
-                    @field(destination.*, f.name) = Binary.get(f.type, payload[offset..][0..n]) catch unreachable;
-                    offset += n;
-                }
+                Binary.read(f.type, payload[f.start..f.end], &@field(destination.*, f.name)) catch unreachable;
             }
         }
+
         /// Use to inspect candidate fields during application validation.
         pub fn readField(comptime name: []const u8, payload: []const u8) !@FieldType(T, name) {
-            if (comptime !@hasField(T, name) or !selected(cfg, name)) @compileError("Field not in message: " ++ name);
-            if (payload.len != encoded_size) return error.InvalidLength;
-            const offset = comptime blk: {
-                var n: usize = 0;
+            if (payload.len != size) return error.InvalidLength;
+            const field = comptime blk: {
                 for (fields) |f| {
-                    if (!selected(cfg, f.name)) continue;
-                    if (std.mem.eql(u8, f.name, name)) break :blk n;
-                    n += Binary.size(f.type);
+                    if (std.mem.eql(u8, f.name, name)) break :blk f;
                 }
-                unreachable;
+                @compileError("Field not in message: " ++ name);
             };
-            const n = comptime Binary.size(@FieldType(T, name));
-            return Binary.get(@FieldType(T, name), payload[offset..][0..n]);
+            const bytes = payload[field.start..field.end];
+            try Binary.read(field.type, bytes, null);
+            var value: field.type = undefined;
+            Binary.read(field.type, bytes, &value) catch unreachable;
+            return value;
+        }
+        /// Slices alias `source` in declaration order and die with it.
+        /// A synchronous caller must not retain them after returning.
+        /// This compile-errors when `can_borrow` is false; encode a snapshot instead.
+        pub fn borrowParts(source: *const T) [field_count][]const u8 {
+            if (comptime !can_borrow) @compileError("Schema is not borrowable; encode a snapshot with encodePacket");
+            var parts: [field_count][]const u8 = undefined;
+            inline for (fields, 0..) |f, i| parts[i] = std.mem.asBytes(&@field(source.*, f.name));
+            return parts;
         }
     };
 }
 
-/// Protocols operate on complete packets. The endpoint writes the payload
-/// directly into the final packet buffer, with no intermediate message buffer.
-pub const RawProtocol = struct {
-    pub const header_size = 0;
-    pub const trailer_size = 0;
-    pub fn seal(packet: []u8, schema_hash: u64) void { _ = packet; _ = schema_hash; }
-    pub fn open(packet: []const u8, schema_hash: u64) ![]const u8 { _ = schema_hash; return packet; }
-};
 /// [8-byte schema hash][payload][4-byte CRC32 of header + payload].
 /// Detects accidental corruption and incompatible types, NOT malicious input.
 pub const RoboticsProtocol = struct {
@@ -382,6 +362,16 @@ pub const RoboticsProtocol = struct {
         const end = packet.len - 4;
         std.mem.writeInt(u32, packet[end..][0..4], std.hash.Crc32.hash(packet[0..end]), .little);
     }
+    /// Writes the header and CRC around borrowed payload segments. Does not copy them.
+    /// The slices must stay alive through a synchronous send and must not be retained after it returns.
+    pub fn sealParts(header: []u8, parts: []const []const u8, trailer: []u8, schema_hash: u64) void {
+        if (header.len != header_size or trailer.len != trailer_size) unreachable;
+        std.mem.writeInt(u64, header[0..8], schema_hash, .little);
+        var crc = std.hash.Crc32.init();
+        crc.update(header);
+        for (parts) |part| crc.update(part);
+        std.mem.writeInt(u32, trailer[0..4], crc.final(), .little);
+    }
     pub fn open(packet: []const u8, schema_hash: u64) ![]const u8 {
         if (packet.len < header_size + trailer_size) return error.InvalidLength;
         const end = packet.len - 4;
@@ -391,225 +381,110 @@ pub const RoboticsProtocol = struct {
     }
 };
 
-pub fn Endpoint(comptime Channel: type, comptime Protocol: type,
-    comptime Tx: MessageConfig, comptime Rx: MessageConfig) type {
-    const TX = Schema(Tx, .tx);
-    const RX = Schema(Rx, .rx);
-    return struct {
-        const Self = @This();
-        pub const TxSchema = TX;
-        pub const RxSchema = RX;
-        pub const tx_size = Protocol.header_size + TX.encoded_size + Protocol.trailer_size;
-        pub const rx_size = Protocol.header_size + RX.encoded_size + Protocol.trailer_size;
-        channel: Channel,
-        tx_buffer: [tx_size]u8 = undefined,
-        rx_buffer: [rx_size]u8 = undefined,
-
-        pub fn init(channel: Channel) Self { return .{ .channel = channel }; }
-        pub fn send(self: *Self, io: std.Io, source: *const Tx.Data) !void {
-            try TX.encode(source, self.tx_buffer[Protocol.header_size..][0..TX.encoded_size]);
-            Protocol.seal(&self.tx_buffer, TX.hash);
-            try self.channel.send(io, &self.tx_buffer);
-        }
-        fn receivePayload(self: *Self, io: std.Io) !?[]const u8 {
-            const n = (try self.channel.receive(io, &self.rx_buffer)) orelse return null;
-            if (n != rx_size) return error.InvalidLength;
-            const payload = try Protocol.open(self.rx_buffer[0..n], RX.hash);
-            try RX.validate(payload);
-            return payload;
-        }
-        pub fn receiveInto(self: *Self, io: std.Io, destination: *Rx.Data) !bool {
-            const payload = (try self.receivePayload(io)) orelse return false;
-            RX.commit(destination, payload);
-            return true;
-        }
-        /// Validator signature: fn(*const Rx.Data, []const u8) !void.
-        /// Use RxSchema.readField to inspect incoming values before commit.
-        /// Must not mutate destination or packet. For actual actuators, use
-        /// this method or an equivalent application-level safety check.
-        pub fn receiveIntoChecked(self: *Self, io: std.Io, destination: *Rx.Data, comptime validate: anytype) !bool {
-            const payload = (try self.receivePayload(io)) orelse return false;
-            try validate(destination, payload);
-            RX.commit(destination, payload);
-            return true;
-        }
-        pub fn receive(self: *Self, io: std.Io) !?Rx.Data {
-            if (comptime Rx.selection != .all) @compileError("Partial messages require receiveInto");
-            var value: Rx.Data = undefined;
-            if (!try self.receiveInto(io, &value)) return null;
-            return value;
-        }
-        /// Optional channel progress hook (e.g. buffered serial transmission).
-        pub fn poll(self: *Self, io: std.Io) !void {
-            if (comptime @hasDecl(Channel, "poll")) try self.channel.poll(io);
-        }
-    };
+pub fn packetSize(
+    comptime Protocol: type,
+    comptime S: type,
+) usize {
+    return Protocol.header_size + S.size + Protocol.trailer_size;
 }
 
-/// In-process, single-threaded packet transport; one slot per direction.
-/// Useful for deterministic simulation and tests. No implicit overwrite.
-pub fn PacketSlot(comptime capacity: usize) type {
-    return struct { bytes: [capacity]u8 = undefined, len: ?usize = null };
-}
-pub fn LocalChannel(comptime capacity: usize) type {
-    const Slot = PacketSlot(capacity);
-    return struct {
-        const Self = @This();
-        tx: *Slot,
-        rx: *Slot,
-        pub fn send(self: *Self, io: std.Io, bytes: []const u8) !void {
-            _ = io;
-            if (bytes.len > capacity) return error.MessageTooLarge;
-            if (self.tx.len != null) return error.WouldBlock;
-            @memcpy(self.tx.bytes[0..bytes.len], bytes);
-            self.tx.len = bytes.len;
-        }
-        pub fn receive(self: *Self, io: std.Io, out: []u8) !?usize {
-            _ = io;
-            const n = self.rx.len orelse return null;
-            self.rx.len = null;
-            if (n > out.len) return error.BufferTooSmall;
-            @memcpy(out[0..n], self.rx.bytes[0..n]);
-            return n;
-        }
-    };
+/// Encodes a snapshot into caller-owned memory. Returns the packet prefix of `buffer`.
+pub fn encodePacket(
+    comptime Protocol: type,
+    comptime S: type,
+    source: *const S.Data,
+    buffer: []u8,
+) ![]const u8 {
+    const size = comptime packetSize(Protocol, S);
+    if (buffer.len < size) return error.BufferTooSmall;
+    const packet = buffer[0..size];
+    try S.encode(source, packet[Protocol.header_size..][0..S.size]);
+    Protocol.seal(packet, S.hash);
+    return packet;
 }
 
-/// UDP adapter for std.Io.net. Socket creation/binding/closing remains with
-/// the caller. Receive is polled with zero timeout. Socket.send is synchronous
-/// and its actual latency depends on the Io backend; not a hard RT guarantee.
-pub const UdpChannel = struct {
-    socket: std.Io.net.Socket,
-    destination: std.Io.net.IpAddress,
-    pub fn send(self: *UdpChannel, io: std.Io, bytes: []const u8) !void {
-        try self.socket.send(io, &self.destination, bytes);
-    }
-    pub fn receive(self: *UdpChannel, io: std.Io, out: []u8) !?usize {
-        const packet = self.socket.receiveTimeout(io, out, .{
-            .duration = .{ .raw = .fromMilliseconds(0), .clock = .awake },
-        }) catch |err| switch (err) {
-            error.Timeout => return null,
-            else => return err,
-        };
-        if (packet.flags.trunc) return error.BufferTooSmall;
-        return packet.data.len;
-    }
-};
-
-/// UART/USB-serial/TCP framing adapter. Driver provides nonblocking
-/// read(io, []u8) !usize and write(io, []const u8) !usize; zero means no progress.
-/// A two-byte little-endian length precedes every complete Protocol packet.
-/// Both peers must use this framing. This is not the old Proteus serial format.
-/// A bad length or disconnected stream requires reset/reconnect (no resync).
-/// send queues one packet; poll performs at most one driver write per call.
-pub fn StreamChannel(comptime Driver: type, comptime capacity: usize) type {
-    if (capacity == 0 or capacity > 65535) @compileError("Invalid stream capacity");
-    return struct {
-        const Self = @This();
-        driver: Driver,
-        tx: [capacity + 2]u8 = undefined,
-        tx_len: usize = 0,
-        tx_pos: usize = 0,
-        prefix: [2]u8 = undefined,
-        prefix_pos: usize = 0,
-        rx: [capacity]u8 = undefined,
-        rx_len: usize = 0,
-        rx_pos: usize = 0,
-        failed: bool = false,
-
-        pub fn send(self: *Self, io: std.Io, bytes: []const u8) !void {
-            _ = io;
-            if (self.failed) return error.StreamDesynchronized;
-            if (self.tx_len != 0) return error.WouldBlock;
-            if (bytes.len == 0 or bytes.len > capacity) return error.MessageTooLarge;
-            std.mem.writeInt(u16, self.tx[0..2], @intCast(bytes.len), .little);
-            @memcpy(self.tx[2..][0..bytes.len], bytes);
-            self.tx_len = bytes.len + 2;
-            self.tx_pos = 0;
-        }
-        pub fn poll(self: *Self, io: std.Io) !void {
-            if (self.failed) return error.StreamDesynchronized;
-            if (self.tx_len == 0) return;
-            const remaining = self.tx[self.tx_pos..self.tx_len];
-            const n = self.driver.write(io, remaining) catch |err| { self.failed = true; return err; };
-            if (n > remaining.len) { self.failed = true; return error.InvalidDriverResult; }
-            self.tx_pos += n;
-            if (self.tx_pos == self.tx_len) { self.tx_len = 0; self.tx_pos = 0; }
-        }
-        pub fn receive(self: *Self, io: std.Io, out: []u8) !?usize {
-            if (self.failed) return error.StreamDesynchronized;
-            if (self.prefix_pos < 2) {
-                const part = self.prefix[self.prefix_pos..];
-                const n = self.driver.read(io, part) catch |err| { self.failed = true; return err; };
-                if (n > part.len) { self.failed = true; return error.InvalidDriverResult; }
-                self.prefix_pos += n;
-                if (self.prefix_pos < 2) return null;
-                self.rx_len = std.mem.readInt(u16, &self.prefix, .little);
-                if (self.rx_len == 0 or self.rx_len > capacity) {
-                    self.failed = true; return error.InvalidFrameLength;
-                }
-            }
-            const part = self.rx[self.rx_pos..self.rx_len];
-            const n = self.driver.read(io, part) catch |err| { self.failed = true; return err; };
-            if (n > part.len) { self.failed = true; return error.InvalidDriverResult; }
-            self.rx_pos += n;
-            if (self.rx_pos != self.rx_len) return null;
-            const len = self.rx_len;
-            self.prefix_pos = 0; self.rx_pos = 0; self.rx_len = 0;
-            if (len > out.len) return error.BufferTooSmall;
-            @memcpy(out[0..len], self.rx[0..len]);
-            return len;
-        }
-    };
+/// All payload segments borrow original storage. Header and trailer are caller-owned.
+/// Keep all bytes unchanged until the synchronous send returns.
+pub fn borrowPacket(comptime Protocol: type, comptime S: type, source: *const S.Data, header: *[Protocol.header_size]u8, trailer: *[Protocol.trailer_size]u8) [S.field_count + 2][]const u8 {
+    const payload = S.borrowParts(source);
+    Protocol.sealParts(header, &payload, trailer, S.hash);
+    var result: [S.field_count + 2][]const u8 = undefined;
+    result[0] = header;
+    @memcpy(result[1..][0..S.field_count], &payload);
+    result[result.len - 1] = trailer;
+    return result;
 }
-pub const SerialChannel = StreamChannel;
 
-/// Optional type-erased channel, only for runtime backend interchangeability.
-/// Static endpoints can use concrete channels directly instead.
-pub const AnyChannel = struct {
-    userdata: *anyopaque,
-    vtable: *const VTable,
-    pub const VTable = struct {
-        send: *const fn (*anyopaque, std.Io, []const u8) anyerror!void,
-        receive: *const fn (*anyopaque, std.Io, []u8) anyerror!?usize,
-        poll: *const fn (*anyopaque, std.Io) anyerror!void,
-    };
-    pub fn send(self: *AnyChannel, io: std.Io, bytes: []const u8) !void { return self.vtable.send(self.userdata, io, bytes); }
-    pub fn receive(self: *AnyChannel, io: std.Io, out: []u8) !?usize { return self.vtable.receive(self.userdata, io, out); }
-    pub fn poll(self: *AnyChannel, io: std.Io) !void { return self.vtable.poll(self.userdata, io); }
-    pub fn init(driver: anytype) AnyChannel {
-        const D = @TypeOf(driver.*);
-        const Adapter = struct {
-            fn cast(p: *anyopaque) *D { return @ptrCast(@alignCast(p)); }
-            fn sendImpl(p: *anyopaque, io: std.Io, bytes: []const u8) anyerror!void { return cast(p).send(io, bytes); }
-            fn receiveImpl(p: *anyopaque, io: std.Io, out: []u8) anyerror!?usize { return cast(p).receive(io, out); }
-            fn pollImpl(p: *anyopaque, io: std.Io) anyerror!void {
-                if (comptime @hasDecl(D, "poll")) try cast(p).poll(io);
-            }
-            const table: VTable = .{ .send = sendImpl, .receive = receiveImpl, .poll = pollImpl };
-        };
-        return .{ .userdata = driver, .vtable = &Adapter.table };
-    }
-};
-
-/// Device wrappers forward to concrete hardware or simulated drivers.
-/// Frame is a borrowed resource; do not release until all consumers finish.
-pub fn Camera(comptime Driver: type) type {
-    return struct {
-        const Self = @This();
-        pub const Frame = Driver.Frame;
-        pub const Config = Driver.Config;
-        driver: Driver,
-        pub fn configure(self: *Self, io: std.Io, config: Config) !void { try self.driver.configure(io, config); }
-        pub fn acquire(self: *Self, io: std.Io) !?Frame { return self.driver.acquire(io); }
-        pub fn release(self: *Self, io: std.Io, frame: Frame) !void { try self.driver.release(io, frame); }
-    };
+fn validatedPayload(
+    comptime Protocol: type,
+    comptime S: type,
+    packet: []const u8,
+) ![]const u8 {
+    if (packet.len != comptime packetSize(Protocol, S)) return error.InvalidLength;
+    const payload = try Protocol.open(packet, S.hash);
+    try S.validate(payload);
+    return payload;
 }
-pub fn Motor(comptime Driver: type, comptime Scalar: type) type {
-    return struct {
-        const Self = @This();
-        driver: Driver,
-        pub fn setVelocity(self: *Self, io: std.Io, velocity: Scalar) !void { try self.driver.setVelocity(io, velocity); }
-        pub fn stop(self: *Self, io: std.Io) !void { try self.driver.stop(io); }
+
+/// Validator that accepts every structurally valid payload.
+pub fn acceptAll(_: anytype, _: []const u8) error{}!void {}
+
+/// Checks the whole packet, then writes only the participating fields.
+/// Receiving into a live context is an explicit caller decision, not a schema permission.
+pub fn decodePacketInto(
+    comptime Protocol: type,
+    comptime S: type,
+    packet: []const u8,
+    destination: *S.Data,
+) !void {
+    return decodePacketIntoChecked(Protocol, S, packet, destination, acceptAll);
+}
+
+/// `validate` is `fn (*const S.Data, payload: []const u8) !void`.
+/// It sees the opened payload and must not modify `destination`. A failure leaves `destination` unchanged.
+/// Use `Schema.readField` to inspect candidate values.
+pub fn decodePacketIntoChecked(
+    comptime Protocol: type,
+    comptime S: type,
+    packet: []const u8,
+    destination: *S.Data,
+    comptime validate: anytype,
+) !void {
+    const payload = try validatedPayload(Protocol, S, packet);
+    try validate(destination, payload);
+    S.commit(destination, payload);
+}
+
+test "selected fields commit only after the whole packet passes validation" {
+    const Access = enum { runtime, controllable };
+    const Message = struct {
+        private: u8,
+        position: ?@Vector(3, f64),
+        flags: [2]bool,
+        pub const io = .{ .position = Access.controllable, .flags = Access.controllable };
     };
+    const S = Schema(Message, Access.controllable);
+    const P = RoboticsProtocol;
+    const sent: Message = .{ .private = 9, .position = .{ 1, 2, 3 }, .flags = .{ true, false } };
+    var received: Message = .{ .private = 7, .position = null, .flags = .{ false, true } };
+    const initial = received;
+    var packet: [packetSize(P, S)]u8 = undefined;
+    _ = try encodePacket(P, S, &sent, &packet);
+    const payload = packet[P.header_size..][0..S.size];
+    try std.testing.expectEqual(sent.position, try S.readField("position", payload));
+    const reject = struct {
+        fn validate(_: *const Message, _: []const u8) !void {
+            return error.Rejected;
+        }
+    }.validate;
+    try std.testing.expectError(error.Rejected, decodePacketIntoChecked(P, S, &packet, &received, reject));
+    try std.testing.expectEqual(initial, received);
+    payload[payload.len - 1] = 2;
+    P.seal(&packet, S.hash);
+    try std.testing.expectError(error.InvalidEncoding, decodePacketInto(P, S, &packet, &received));
+    try std.testing.expectEqual(initial, received);
+    payload[payload.len - 1] = 0;
+    P.seal(&packet, S.hash);
+    try decodePacketInto(P, S, &packet, &received);
+    try std.testing.expectEqual(Message{ .private = initial.private, .position = sent.position, .flags = sent.flags }, received);
 }
