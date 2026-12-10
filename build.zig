@@ -251,12 +251,12 @@ pub fn build(b: *std.Build) !void {
             .link_libc = true,
             .link_libcpp = true,
         });
-        for ([_][]const u8{ "tests/rtp_stream_test.cpp", "tools/viewer/video_gstreamer.cpp", "auvs/proteus_hwd/rtp_relay.cpp" }) |path| {
+        for ([_][]const u8{ "tests/video_stream_test.cpp", "tools/viewer/video_gstreamer.cpp", "auvs/proteus_hwd/video_sender.cpp" }) |path| {
             rtp_test_mod.addCSourceFile(.{ .file = b.path(path), .flags = &.{ "-std=c++17", "-Wall", "-Wextra", "-Werror" } });
         }
         rtp_test_mod.linkSystemLibrary("gstreamer-app-1.0", .{ .use_pkg_config = .force });
         rtp_test_mod.linkSystemLibrary("gstreamer-video-1.0", .{ .use_pkg_config = .force });
-        const rtp_tests = b.addExecutable(.{ .name = "rtp_stream_test", .root_module = rtp_test_mod });
+        const rtp_tests = b.addExecutable(.{ .name = "video_stream_test", .root_module = rtp_test_mod });
         const run_rtp_tests = b.addRunArtifact(rtp_tests);
         test_step.dependOn(&run_rtp_tests.step);
     }
@@ -318,7 +318,7 @@ pub fn build(b: *std.Build) !void {
     integration.addArtifactArg(deadline_sensor);
 
     const zed = b.option(bool, "zed", "Build the ZED camera plugin (requires ZED SDK and CUDA)") orelse false;
-    const zed_rtp = b.option(bool, "zed-rtp", "Enable standard RTP relay in the ZED plugin (SDK >= 5.4 and GStreamer)") orelse false;
+    const zed_rtp = b.option(bool, "zed-rtp", "Enable live H.264/RTP video from the ZED plugin (needs GStreamer and x264enc)") orelse false;
     if (zed_rtp and !zed) @panic("-Dzed-rtp requires -Dzed");
     if (zed) {
         const lib_auv_proteus_hwd = b.addSystemCommand(&.{cxx});
@@ -331,8 +331,8 @@ pub fn build(b: *std.Build) !void {
         const lib_auv_proteus_hwd_so = lib_auv_proteus_hwd.addOutputFileArg("libauv_proteus_hwd.so");
         if (zed_rtp) {
             lib_auv_proteus_hwd.addArg("-DAUV_STANDARD_RTP");
-            lib_auv_proteus_hwd.addFileArg(b.path("auvs/proteus_hwd/rtp_relay.cpp"));
-            lib_auv_proteus_hwd.addFileInput(b.path("auvs/proteus_hwd/rtp_relay.hpp"));
+            lib_auv_proteus_hwd.addFileArg(b.path("auvs/proteus_hwd/video_sender.cpp"));
+            lib_auv_proteus_hwd.addFileInput(b.path("auvs/proteus_hwd/video_sender.hpp"));
         }
         lib_auv_proteus_hwd.addFileArg(b.path("auvs/proteus_hwd/auv.cpp"));
         lib_auv_proteus_hwd.addFileArg(b.path("auvs/proteus_hwd/object_map.cpp"));

@@ -105,13 +105,12 @@ void run() {
       GstBuffer *buffer = gst_sample_get_buffer(sample);
       if (caps && buffer && gst_video_info_from_caps(&info, caps) &&
           GST_VIDEO_INFO_FORMAT(&info) == GST_VIDEO_FORMAT_RGBA &&
-          GST_VIDEO_INFO_WIDTH(&info) >= 2 && GST_VIDEO_INFO_WIDTH(&info) % 2 == 0 &&
           gst_video_frame_map(&mapped, &info, buffer, GST_MAP_READ)) {
-        const int width = GST_VIDEO_INFO_WIDTH(&info) / 2; // ZED stream is left/right side-by-side.
+        const int width = GST_VIDEO_INFO_WIDTH(&info);
         const int height = GST_VIDEO_INFO_HEIGHT(&info);
         const auto *pixels = static_cast<const unsigned char *>(GST_VIDEO_FRAME_PLANE_DATA(&mapped, 0));
         const int stride = GST_VIDEO_FRAME_PLANE_STRIDE(&mapped, 0);
-        if (width > 0 && height > 0 && width <= 8192 && height <= 8192 && stride >= width * 8) {
+        if (width > 0 && height > 0 && width <= 8192 && height <= 8192 && stride >= width * 4) {
           std::lock_guard<std::mutex> guard(frame_mutex);
           frame.resize(static_cast<size_t>(width) * static_cast<size_t>(height) * 4);
           for (int y = 0; y < height; ++y)
