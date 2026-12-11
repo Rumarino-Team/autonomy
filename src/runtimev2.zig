@@ -2,19 +2,40 @@
 const context = @import("Context.zig");
 const bc = @import("BodyControl.zig");
 const math = @import("math.zig");
-
-pub const State = struct {
-    control: context.ControlContext,
-    perception: context.PerceptionContext,
-    mission: context.MissionContext,
-
+const std = @import("std");
+const zed_enabled = @import("build_options").zed_camera;
+const zed = if (zed_enabled) @import("camera/ZedV4l2.zig") else @import("camera/ZedStub.zig");
+pub const PlatformType =  enum(u8){
+    Linux,
+    Simulation,
 };
+
+
 
 const fscalar : type = f64;
 const zero3: math.Vector3f = @splat(0);
 
 
 
+// Initial Configuration 
+
+const Configuration =  struct {
+    current_platform: PlatformType,
+    camera_device: []const u8 = "/dev/video0",
+};
+
+
+pub const default_config: Configuration = .{ .current_platform = .Linux };
+
+
+
+pub const State = struct {
+    sensor: context.SensorContext,
+    control: context.ControlContext,
+    perception: context.PerceptionContext,
+    mission: context.MissionContext,
+    config: Configuration,
+};
 
 
 
@@ -226,41 +247,92 @@ pub fn controlUpdate(state: *State) []f64 {
         rotation_command[0], rotation_command[1], rotation_command[2],
     };
     return math.tamToThrusters(&state.control.tam, wrench, state.control.thrustor_saturate, 5.0, &state.control.thrusters);
-
-
-    
-
-
-    
-
-
-
-
-
-
-
 }   
+
+
+
+pub fn receiveSensorFrame(state: *State) !void{
+    switch(state.sensor.platform_data)  {
+        .Linux => |*v4l2| try captureV4l2Frame(&state.sensor, v4l2),
+        .Simulation => {},
+    }
+}
+
+/// Points `sensor.rgb` at the newest driver buffer without copying it.
+pub fn  captureV4l2Frame(sensor: *context.SensorContext, v4l2: *context.V4l2Data) !void{
+    if (v4l2.held_index) |index| {
+        v4l2.held_index = null;
+        try zed.enqueue(v4l2.fd, index);
+    }
+
+    const buf = try zed.dequeueLatest(v4l2.fd);
+    errdefer zed.enqueue(v4l2.fd, buf.index) catch {};
+    if (buf.index >= v4l2.buffer_len) return error.V4l2BadBufferIndex;
+    if (buf.bytesused < @as(usize, v4l2.stride) * v4l2.height) return error.V4l2ShortFrame;
+
+    v4l2.held_index = buf.index;
+    sensor.rgb = .{
+        .data = v4l2.buffers[buf.index][0..buf.bytesused],
+        .width = v4l2.width,
+        .height = v4l2.height,
+        .stride = v4l2.stride,
+        .format = .yuyv,
+        .timestamp_ns = zed.timestampNs(&buf),
+        .sequence = buf.sequence,
+    };
+}
+
+fn openV4l2(sensor: *context.SensorContext, device_path: []const u8) !void {
+    const device = try zed.ZedV4l2.open(device_path);
+    var v4l2: context.V4l2Data = .{
+        .fd = device.fd,
+        .width = device.width,
+        .height = device.height,
+        .stride = device.stride,
+        .buffers = undefined,
+        .buffer_len = device.buffers_len,
+        .streaming = device.streaming,
+        .held_index = null,
+    };
+    @memcpy(v4l2.buffers[0..device.buffers_len], device.buffers[0..device.buffers_len]);
+    sensor.platform_data = .{ .Linux = v4l2 };
+}
+
+pub fn init(state: *State) !void{
+    // TODO: INIT the State Structs Specially Configuration should happen here
+    switch (state.config.current_platform) {
+        .Linux => try openV4l2(&state.sensor, state.config.camera_device),
+        .Simulation => state.sensor.platform_data = .{ .Simulation = .{} },
+    }
+}
+
+pub fn deinit(state: *State) void {
+    switch (state.sensor.platform_data) {
+        .Linux => |*v4l2| zed.close(v4l2.fd, v4l2.buffers[0..v4l2.buffer_len], v4l2.streaming),
+        .Simulation => {},
+    }
+}
 
 
 
 
 
 pub fn tick( state: *State) !void{
-
+    // try init(state)            // We have to initialize data somewhere I guess
     // try receiveSensorFrames(state);// TODO: v4l2 and Other Drivers as we want to expand
     // try Localization(state);       // TODO: IMPLEMENT AI SLAM > Classical SLAM > VIO > Depth Images
     // try Mapping(state);            // TODO: Mapping  Strategy: Saving Depth Images in a buffer and convert them
                                       //       to Point Clouds , Voxels, ESDF, Meshes or Depth Images instant projections with unify spaces
     //  try Planning(state);          // TODO: Piece Linear Local Planning First For submarines we dont need to consider other things                                 
     // try perceptionProcessing(state); //TOO:  YOLO
-
+    try receiveSensorFrame(state);
     try control(state);
 
     // try MicroController(state);    // TODO: Send data through UART to Motors
 
     // try Networking(state)          // TODO: Networking Interactions  Send and receive data.            
 
-
+    // Optional Render GUI (state);
 
 
 

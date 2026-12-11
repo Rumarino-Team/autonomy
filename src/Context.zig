@@ -1,5 +1,5 @@
 const math = @import("math.zig");
-
+const std = @import("std");
 
 pub const Vector3 = math.Vector3f; // Position and rotation
 pub const Vector2 = math.Vector2f; // 2d image points
@@ -31,6 +31,132 @@ pub const Point2u = struct {
 
 
 pub const AxisOk = @Vector(DOF3, bool);
+
+const CameraType =  enum(u8){
+    DepthCamera,
+    MonocularCamera,
+    // I'm not considering other type of cameras for now
+};
+
+pub const PixelFormat = enum(u8) { rgb8, bgr8, rgba8, mono8, yuyv };
+pub const DepthEncoding = enum(u8) { u16_mm, f32_m };
+pub const DistortionModel = enum(u8) { none, plumb_bob, equidistant }; // radtan / fisheye
+pub const CameraIntrinsics = struct {
+    fx: f64,
+    fy: f64,
+    cx: f64,
+    cy: f64,
+    distortion_model: DistortionModel,
+    /// k1 k2 p1 p2 k3 for plumb_bob; k1..k4 for equidistant.
+    distortion: [5]f64,
+};
+/// Sensor frame expressed in the body frame.
+pub const Extrinsics = struct {
+    translation: Vector3,
+    rotation: Vector4,
+};
+pub const ImageFrame = struct {
+    data: []const u8,
+    width: u32,
+    height: u32,
+    /// Bytes per row; can be larger than width * bytes_per_pixel when rows are padded.
+    stride: u32,
+    format: PixelFormat,
+    timestamp_ns: u64,
+    sequence: u32,
+};
+pub const DepthFrame = struct {
+    data: []const u8,
+    width: u32,
+    height: u32,
+    stride: u32,
+    encoding: DepthEncoding,
+    /// Multiply the raw value by this to get meters (0.001 for u16_mm).
+    depth_scale: f32,
+    min_range_m: f32,
+    max_range_m: f32,
+    timestamp_ns: u64,
+    sequence: u32,
+};
+pub const ImuSample = struct {
+    /// Body frame, m/s^2, gravity included.
+    linear_acceleration: Vector3,
+    /// Body frame, rad/s.
+    angular_velocity: Vector3,
+    /// Only present if the IMU fuses orientation onboard.
+    orientation: ?Vector4,
+    magnetic_field: ?Vector3,
+    temperature_c: f32,
+    timestamp_ns: u64,
+};
+pub const ImuNoise = struct {
+    accel_noise_density: f64,
+    accel_random_walk: f64,
+    gyro_noise_density: f64,
+    gyro_random_walk: f64,
+};
+
+pub const PlatformType =  enum(u8){
+    Linux,
+    Simulation,
+};
+
+
+const MappedBuffer = []align(std.heap.page_size_min) u8;
+const buffer_count  = 4;
+pub const V4l2Data =  struct {
+ fd: c_int,
+ /// Full side-by-side width; the left eye is the first `width / 2` pixels of each row.
+ width: u32,
+ height: u32,
+ /// Bytes per row. Can exceed `width * 2` because the driver may pad rows for alignment.
+ stride:  u32,
+ /// Driver buffers mapped into this process; reading them needs no copy out of the kernel.
+ buffers: [buffer_count]MappedBuffer, 
+ buffer_len: u32,
+ /// Whether VIDIOC_STREAMON succeeded, so shutdown knows to call VIDIOC_STREAMOFF.
+ streaming: bool,
+ /// Buffer that `SensorContext.rgb` points into. The driver can't reuse it until it is queued again.
+ held_index: ?u32,
+};
+
+pub const SensorSimulatedData =  struct{
+// Fill with the data of the simulation 
+// In my arquitecture I think that Simulation things
+// Should be more of a platform rather than a separated object
+// In the applications.
+};
+
+pub const PlatformData = union(PlatformType){
+    Linux: V4l2Data,
+    Simulation: SensorSimulatedData 
+}  ;
+pub const SensorContext = struct {
+
+    // TODO: To Implement We should assign all Sensor data to Platforms
+
+    // camera_type: CameraType, 
+    /// On Linux this aliases a driver buffer (side-by-side YUYV) and is only valid until the next frame.
+    rgb: ImageFrame,
+    // /// Null for MonocularCamera.
+    // depth: ?DepthFrame,
+    // rgb_intrinsics: CameraIntrinsics,
+    // depth_intrinsics: ?CameraIntrinsics,
+    // camera_extrinsics: Extrinsics,
+    // imu: ImuSample,
+    // imu_extrinsics: Extrinsics,
+    // imu_noise: ImuNoise,
+    // accel_bias: Vector3,
+    // gyro_bias: Vector3,
+    // pressure_pa: f64,
+    // pressure_timestamp_ns: u64,
+
+    // 
+
+
+    platform_data: PlatformData
+};
+
 
 
 pub const PerceptionContext = struct {

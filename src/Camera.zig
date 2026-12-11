@@ -6,7 +6,7 @@ const simulator_enabled = @import("build_options").simulator;
 const SimSession = if (simulator_enabled) @import("simulator/Session.zig") else void;
 
 const zed_enabled = @import("build_options").zed_camera;
-const ZedV4l2 = if (zed_enabled) @import("zed_v4l2").ZedV4l2 else @import("camera/ZedStub.zig").ZedV4l2;
+const ZedV4l2 = if (zed_enabled) @import("camera/ZedV4l2.zig").ZedV4l2 else @import("camera/ZedStub.zig").ZedV4l2;
 
 const sample_mod = @import("camera/Sample.zig");
 pub const max_rgb_bytes = sample_mod.max_rgb_bytes;

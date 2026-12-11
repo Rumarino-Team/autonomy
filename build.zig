@@ -27,21 +27,13 @@ pub fn build(b: *std.Build) !void {
     exe.root_module.addOptions("build_options", build_options);
     if (zed_camera) {
         exe.root_module.link_libc = true;
-        const camera_sample_mod = b.createModule(.{
-            .root_source_file = b.path("src/camera/Sample.zig"),
+        const v4l2_c = b.addTranslateC(.{
+            .root_source_file = b.path("src/camera/v4l2.h"),
             .target = target,
             .optimize = optimize,
+            .link_libc = true,
         });
-        const zed_mod = b.createModule(.{
-            .root_source_file = b.path("src/camera/ZedV4l2.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &.{
-                .{ .name = "Sample", .module = camera_sample_mod },
-            },
-        });
-        zed_mod.link_libc = true;
-        exe.root_module.addImport("zed_v4l2", zed_mod);
+        exe.root_module.addImport("v4l2_c", v4l2_c.createModule());
     }
     var mujoco_build_step: ?*std.Build.Step = null;
     if (simulator) {
