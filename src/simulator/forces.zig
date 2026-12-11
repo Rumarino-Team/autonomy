@@ -141,7 +141,7 @@ fn thrusters(session: *Session) void {
         const t = compile.childAt(compile.Thruster, model.robot_catalog.column("thrusters"), model.robot_catalog.column("link_head_references"), robot_entity.thruster_children, ti);
         const rotor = &session.rotors[ti];
         const command = session.commands[ti];
-        const index = compile.sceneBodyIndex(model.robot_catalog.column("link_head_references"), t.scene_bodies);
+        const id runtime.ndex = compile.sceneBodyIndex(model.robot_catalog.column("link_head_references"), t.scene_bodies);
         const body = bodies[index];
         const max = t.max_rpm / 60 * 2 * std.math.pi;
         const target = t.command_sign * std.math.clamp(command, -1, 1) * max;
@@ -170,4 +170,4 @@ fn thrusters(session: *Session) void {
         sim.addForce(wrench, axis * @as(runtime.Vec3, @splat(rotor.thrust)), p, sim.fromAbi3(body.com));
         wrench.torque = sim.toAbi3(sim.fromAbi3(wrench.torque) + axis * @as(runtime.Vec3, @splat(rotor.torque)));
     }
-}
+}d runtime.

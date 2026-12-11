@@ -5,9 +5,6 @@ pub fn build(b: *std.Build) !void {
 
     const optimize = b.standardOptimizeOption(.{});
 
-    const cxx = b.option([]const u8, "cxx", "System C++ compiler") orelse "g++";
-    const zed_prefix = b.option([]const u8, "zed-prefix", "ZED SDK install prefix") orelse "/usr/local/zed";
-    const cuda_prefix = b.option([]const u8, "cuda-prefix", "CUDA install prefix") orelse "/usr/local/cuda";
     const exe = b.addExecutable(.{
         .name = "src_3",
         .root_module = b.createModule(.{
@@ -20,10 +17,32 @@ pub fn build(b: *std.Build) !void {
 
     const simulator = b.option(bool, "simulator", "Compile the native Zig/MuJoCo simulator") orelse false;
     const peers = b.option(bool, "peers", "Compile UDP peer endpoints") orelse false;
+    const zed_camera = b.option(bool, "zed-camera", "Enable ZED V4L2 capture backend (no ZED SDK)") orelse false;
+    const nn = b.option(bool, "nn", "Link tinygrad-exported detection and stereo C networks") orelse false;
     const build_options = b.addOptions();
     build_options.addOption(bool, "simulator", simulator);
     build_options.addOption(bool, "peers", peers);
+    build_options.addOption(bool, "zed_camera", zed_camera);
+    build_options.addOption(bool, "nn", nn);
     exe.root_module.addOptions("build_options", build_options);
+    if (zed_camera) {
+        exe.root_module.link_libc = true;
+        const camera_sample_mod = b.createModule(.{
+            .root_source_file = b.path("src/camera/Sample.zig"),
+            .target = target,
+            .optimize = optimize,
+        });
+        const zed_mod = b.createModule(.{
+            .root_source_file = b.path("src/camera/ZedV4l2.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "Sample", .module = camera_sample_mod },
+            },
+        });
+        zed_mod.link_libc = true;
+        exe.root_module.addImport("zed_v4l2", zed_mod);
+    }
     var mujoco_build_step: ?*std.Build.Step = null;
     if (simulator) {
         const cmake_configure = b.addSystemCommand(&.{
@@ -153,20 +172,6 @@ pub fn build(b: *std.Build) !void {
     const run_firmware_tests = b.addRunArtifact(firmware_tests);
     test_step.dependOn(&run_firmware_tests.step);
 
-    const map_tests = b.addExecutable(.{
-        .name = "object_map_test",
-        .root_module = b.createModule(.{
-            .target = target,
-            .optimize = optimize,
-            .link_libc = true,
-            .link_libcpp = true,
-        }),
-    });
-    map_tests.root_module.addCSourceFile(.{ .file = b.path("tests/object_map_test.cpp"), .flags = &.{ "-std=c++17", "-Wall", "-Wextra", "-Werror" } });
-    map_tests.root_module.addCSourceFile(.{ .file = b.path("auvs/proteus_hwd/object_map.cpp"), .flags = &.{ "-std=c++17", "-Wall", "-Wextra", "-Werror" } });
-    const run_map_tests = b.addRunArtifact(map_tests);
-    test_step.dependOn(&run_map_tests.step);
-
     if (viewer_gstreamer) {
         const rtp_test_mod = b.createModule(.{
             .target = target,
@@ -174,7 +179,7 @@ pub fn build(b: *std.Build) !void {
             .link_libc = true,
             .link_libcpp = true,
         });
-        for ([_][]const u8{ "tests/rtp_stream_test.cpp", "tools/viewer/video_gstreamer.cpp", "auvs/proteus_hwd/rtp_relay.cpp" }) |path| {
+        for ([_][]const u8{ "tests/rtp_stream_test.cpp", "tools/viewer/video_gstreamer.cpp", "tools/viewer/rtp_relay.cpp" }) |path| {
             rtp_test_mod.addCSourceFile(.{ .file = b.path(path), .flags = &.{ "-std=c++17", "-Wall", "-Wextra", "-Werror" } });
         }
         rtp_test_mod.linkSystemLibrary("gstreamer-app-1.0", .{ .use_pkg_config = .force });
@@ -196,69 +201,55 @@ pub fn build(b: *std.Build) !void {
     const arduino_step = b.step("arduino", "Compile the Proteus Arduino sketch");
     arduino_step.dependOn(&arduino_compile.step);
 
-    const lib_auv_stationary_sim = b.addLibrary(.{
-        .name = "auv_stationary_sim",
+    const proteus_target = b.resolveTargetQuery(.{
+        .cpu_arch = .avr,
+        .cpu_model = .{ .explicit = &std.Target.avr.cpu.atmega328p },
+        .os_tag = .freestanding,
+        .abi = .none,
+    });
+    const proteus_obj = b.addObject(.{
+        .name = "proteus",
+        .use_llvm = true,
         .root_module = b.createModule(.{
-            .target = b.graph.host,
-            .optimize = optimize,
+            .root_source_file = b.path("arduino/sketches/Proteus/Proteus.zig"),
+            .target = proteus_target,
+            .optimize = .ReleaseSmall,
+            .single_threaded = true,
+            .link_libc = false,
+            .error_tracing = false,
+            .pic = false,
         }),
-        .linkage = .dynamic,
     });
-    lib_auv_stationary_sim.root_module.link_libc = true;
-    lib_auv_stationary_sim.root_module.addCSourceFile(.{
-        .file = b.path("auvs/stationary_sim/auv.c"),
-        .flags = &.{"-fPIC"},
-    });
-    b.installArtifact(lib_auv_stationary_sim);
+    const proteus_link = b.addSystemCommand(&.{ "avr-gcc", "-mmcu=atmega328p", "-Os" });
+    proteus_link.addFileArg(proteus_obj.getEmittedBin());
+    proteus_link.addArg("-o");
+    const proteus_elf = proteus_link.addOutputFileArg("proteus.elf");
+    const proteus_hex_cmd = b.addSystemCommand(&.{ "avr-objcopy", "-O", "ihex" });
+    proteus_hex_cmd.addFileArg(proteus_elf);
+    const proteus_hex = proteus_hex_cmd.addOutputFileArg("proteus.hex");
+    const install_proteus_elf = b.addInstallBinFile(proteus_elf, "proteus.elf");
+    const install_proteus_hex = b.addInstallBinFile(proteus_hex, "proteus.hex");
+    const proteus_step = b.step("proteus", "Build the Proteus ATmega328P Zig firmware");
+    proteus_step.dependOn(&install_proteus_elf.step);
+    proteus_step.dependOn(&install_proteus_hex.step);
 
-    const zed = b.option(bool, "zed", "Build the ZED camera plugin (requires ZED SDK and CUDA)") orelse false;
-    const zed_rtp = b.option(bool, "zed-rtp", "Enable standard RTP relay in the ZED plugin (SDK >= 5.4 and GStreamer)") orelse false;
-    if (zed_rtp and !zed) @panic("-Dzed-rtp requires -Dzed");
-    if (zed) {
-        const lib_auv_proteus_hwd = b.addSystemCommand(&.{cxx});
-        lib_auv_proteus_hwd.addArgs(&.{ "-shared", "-fPIC", "-std=c++17", "-Wall", "-Wextra", "-Werror" });
-        lib_auv_proteus_hwd.addArg(if (optimize == .debug) "-O0" else "-O2");
-        if (optimize == .debug)
-            lib_auv_proteus_hwd.addArg("-g");
-
-        lib_auv_proteus_hwd.addArg("-o");
-        const lib_auv_proteus_hwd_so = lib_auv_proteus_hwd.addOutputFileArg("libauv_proteus_hwd.so");
-        if (zed_rtp) {
-            lib_auv_proteus_hwd.addArg("-DAUV_STANDARD_RTP");
-            lib_auv_proteus_hwd.addFileArg(b.path("auvs/proteus_hwd/rtp_relay.cpp"));
-            lib_auv_proteus_hwd.addFileInput(b.path("auvs/proteus_hwd/rtp_relay.hpp"));
-        }
-        lib_auv_proteus_hwd.addFileArg(b.path("auvs/proteus_hwd/auv.cpp"));
-        lib_auv_proteus_hwd.addFileArg(b.path("auvs/proteus_hwd/object_map.cpp"));
-        lib_auv_proteus_hwd.addFileInput(b.path("auvs/proteus_hwd/object_map.hpp"));
-        lib_auv_proteus_hwd.addFileInput(b.path("auvs/proteus_hwd/coordinates.hpp"));
-        lib_auv_proteus_hwd.addFileInput(b.path("include/auv.h"));
-        lib_auv_proteus_hwd.addFileInput(b.path("include/object_classes.h"));
-        lib_auv_proteus_hwd.addFileInput(b.path("include/math.h"));
-        lib_auv_proteus_hwd.addArgs(&.{
-            "-isystem",
-            b.fmt("{s}/include", .{zed_prefix}),
-            "-isystem",
-            b.fmt("{s}/include", .{cuda_prefix}),
-            b.fmt("-L{s}/lib", .{zed_prefix}),
-            b.fmt("-L{s}/lib64", .{cuda_prefix}),
-            b.fmt("-Wl,-rpath,{s}/lib", .{zed_prefix}),
-            b.fmt("-Wl,-rpath,{s}/lib64", .{cuda_prefix}),
-            "-Wl,--no-undefined",
-            "-lsl_zed",
-            "-lcudart",
-            "-lcuda",
-            "-pthread",
+    if (nn) {
+        exe.root_module.addCSourceFile(.{
+            .file = b.path("vendor/nn/yolo_shim.c"),
+            .flags = &.{"-O2"},
         });
-
-        if (zed_rtp) {
-            const flags = b.run(&.{ "pkg-config", "--cflags", "--libs", "gstreamer-app-1.0" });
-            var parts = std.mem.tokenizeAny(u8, flags, " \t\r\n");
-            while (parts.next()) |part| lib_auv_proteus_hwd.addArg(part);
-        }
-
-        const install_lib_auv_proteus_hwd = b.addInstallFileWithDir(lib_auv_proteus_hwd_so, .lib, "libauv_proteus_hwd.so");
-        b.getInstallStep().dependOn(&install_lib_auv_proteus_hwd.step);
+        exe.root_module.addCSourceFile(.{
+            .file = b.path("vendor/nn/yolo.c"),
+            .flags = &.{"-O3"},
+        });
+        exe.root_module.addCSourceFile(.{
+            .file = b.path("vendor/nn/stereo_shim.c"),
+            .flags = &.{"-O2"},
+        });
+        exe.root_module.addCSourceFile(.{
+            .file = b.path("vendor/nn/stereo.c"),
+            .flags = &.{"-O3"},
+        });
+        exe.root_module.link_libc = true;
     }
-
 }

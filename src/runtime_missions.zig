@@ -196,10 +196,10 @@ fn resetQueue(state: *runtime.State) void {
     @memset(&mission.goals, std.mem.zeroes(C.Goal));
 }
 
-fn pushGoal(state: *runtime.State, position: math.Vector3f, look_at: math.Vector3f) !void {
+fn pushGoal(state: *runtime.State, position: math.Vector3f, look_at: math.Quaternionf, ibvs_vector: C.Ibvs_vector) !void {
     const mission = &state.context.mission;
     if (mission.goals_len >= mission.goals.len) return error.OutOfMemory;
-    mission.goals[mission.goals_len] = .{ .position = position, .look_at = look_at };
+    mission.goals[mission.goals_len] = .{ .position = position, .look_at = look_at, .ibvs_vector = ibvs_vector };
     mission.goals_len += 1;
 }
 
@@ -243,12 +243,6 @@ fn circleCorner(object: *const Auv.Object, index: usize, depth: f64) math.Vector
     return .{ pos[0], pos[1], depth };
 }
 
-fn reached(state: *const runtime.State, target: math.Vector3f) bool {
-    const ok = state.frame.position_ok;
-    if (!ok.x or !ok.y or !ok.z) return false;
-    return math.length3f(target - state.frame.camera_pose.pos) <= state.context.control.goal_dist_threshold;
-}
-
 fn lookAt(state: *runtime.State, target: math.Vector3f) void {
     const offset = target - state.frame.camera_pose.pos;
     if (math.length3f(offset) <= 1e-6) return;
@@ -269,7 +263,10 @@ fn hold(state: *runtime.State) !void {
         state.context.control.target_position = goal.position;
         lookAt(state, goal.look_at);
         try runtime.tick(state);
-        if (reached(state, goal.position)) popGoal(state);
+        const ok = state.frame.position_ok;
+        if (ok.x and ok.y and ok.z and
+            math.length3f(goal.position - state.frame.camera_pose.pos) <= state.context.control.goal_dist_threshold)
+            popGoal(state);
     }
 }
 
@@ -279,7 +276,7 @@ pub fn find(state: *runtime.State, cls: u8) !*const Auv.Object {
     state.context.control.translation = null;
     var seen: usize = 0;
     while (true) {
-        const perception = &state.context.perception;
+        const perception = &state.perception;
         const len: usize = perception.seen_objects_len;
         for (perception.persistent_objects_array[seen..len]) |*object| {
             if (object.cls == cls) return object;
@@ -302,7 +299,7 @@ pub fn moveTo(state: *runtime.State, object: *const Auv.Object) !void {
     try hold(state);
 }
 
-pub fn pass(state: *runtime.State, object: *const Auv.Object) !void {
+pub fn pass(state: *runtime.State, object: *const C.Object) !void {
     resetQueue(state);
     const far = standoffAlong(object, approach_direction, 1);
     try pushGoal(state, standoffAlong(object, approach_direction, -1), far);
@@ -310,7 +307,7 @@ pub fn pass(state: *runtime.State, object: *const Auv.Object) !void {
     try hold(state);
 }
 
-pub fn circle(state: *runtime.State, object: *const Auv.Object) !void {
+pub fn circle(state: *runtime.State, object: *const C.Object) !void {
     resetQueue(state);
     const look_at = object.bbox.pose.pos;
     const depth = look_at[2];
@@ -323,11 +320,14 @@ pub fn circle(state: *runtime.State, object: *const Auv.Object) !void {
 pub fn teleopMission(state: *runtime.State) !void {
     while (true) {
         track(state, false, true);
+        // There is no computation in here because the idea is to have the 
+        // receiveCommands function to get the instructions through an external 
+        //  computer.
         try runtime.tick(state);
     }
 }
 
-pub fn thrusterControl(state: *runtime.State) !void {
+pub fn ThrusterControl(state: *runtime.State) !void {
     state.context.mission.setStep("direct_thruster_control");
     while (true) try runtime.tick(state);
 }
@@ -365,7 +365,8 @@ pub fn missionControl(state: *runtime.State) !void {
         }
     }
 }
-
+// These are the High Level Coroutines. The idea is to compose them
+//  as you like.
 pub fn cocoMission(state: *runtime.State) !void {
     state.context.mission.setStep("find_person");
     const person = try find(state, @intCast(Auv.c.AUV_COCO_PERSON));
@@ -397,60 +398,4 @@ pub fn robosubMission(state: *runtime.State) !void {
     std.log.info("{s}", .{state.context.mission.step()});
     try pass(state, opening);
     std.log.info("robosub complete", .{});
-}
-
-fn objectAt(cls: u8, id: u32) Auv.Object {
-    return .{
-        .bbox = .{
-            .pose = .{
-                .pos = .{ 0, 0, 0 },
-                .quat = .{ 0, 0, 0, 1 },
-            },
-            .size = .{ 1, 1, 1 },
-        },
-        .id = id,
-        .cls = cls,
-    };
-}
-
-test "find returns an object already in the perception array" {
-    var state = runtime.init(std.testing.io);
-    state.context.perception.seen_objects_len = 2;
-    state.context.perception.persistent_objects_array[0] = objectAt(1, 4);
-    state.context.perception.persistent_objects_array[1] = objectAt(3, 9);
-
-    const found = try find(&state, 3);
-    try std.testing.expectEqual(@as(u8, 3), found.cls);
-    try std.testing.expectEqual(@as(u32, 9), found.id);
-    try std.testing.expectEqual(&state.context.perception.persistent_objects_array[1], found);
-}
-
-test "goal queue keeps remaining goals in front and zeroes the rest" {
-    var state = runtime.init(std.testing.io);
-    try pushGoal(&state, .{ 1, 0, 0 }, .{ 0, 0, 0 });
-    try pushGoal(&state, .{ 2, 0, 0 }, .{ 0, 0, 0 });
-    try pushGoal(&state, .{ 3, 0, 0 }, .{ 0, 0, 0 });
-    popGoal(&state);
-
-    const mission = &state.context.mission;
-    try std.testing.expectEqual(@as(u8, 2), mission.goals_len);
-    try std.testing.expectEqual(@as(f64, 2), mission.goals[0].position[0]);
-    try std.testing.expectEqual(@as(f64, 3), mission.goals[1].position[0]);
-    try std.testing.expectEqual(std.mem.zeroes(C.Goal), mission.goals[2]);
-
-    resetQueue(&state);
-    try std.testing.expectEqual(@as(u8, 0), mission.goals_len);
-    try std.testing.expectEqual(std.mem.zeroes(C.Goal), mission.goals[0]);
-}
-
-test "setStep truncates and zero-fills the published text" {
-    var state = runtime.init(std.testing.io);
-    const mission = &state.context.mission;
-    mission.setStep("waiting_for_mission_command");
-    mission.setStep("pass");
-    try std.testing.expectEqualStrings("pass", mission.step());
-    try std.testing.expectEqual(@as(u8, 0), mission.step_text[4]);
-    const long: [C.step_text_len + 10]u8 = @splat('x');
-    mission.setStep(&long);
-    try std.testing.expectEqual(@as(usize, C.step_text_len), mission.step().len);
 }

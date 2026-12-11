@@ -10,16 +10,17 @@ sudo apt install build-essential cmake pkg-config python3 \
 
 ## Hardware (Jetson + Proteus)
 
-**On the vehicle** (ZED SDK under `/usr/local/zed`, CUDA under `/usr/local/cuda`):
+**On the vehicle:**
 
 ```sh
-zig build -Dzed -Dzed-prefix=/usr/local/zed -Dcuda-prefix=/usr/local/cuda
+zig build -Dzed-camera   # ZED 2i V4L2 capture (no ZED SDK)
+zig build -Dnn           # tinygrad-exported yolo.c / stereo.c
 ./zig-out/bin/src_3
 ```
 
-Use the **Proteus** profile, serial port, and `libauv_proteus_hwd.so` paths from the viewer (UDP control **8080**, telemetry **5600**). Set **telemetry** on the Jetson to your ground-station IP `:5600` when the viewer is not on the same host.
+Perception uses in-process `Camera` + `ComputerVision` (no `libauv_*.so` plugins). Thruster firmware: `zig build proteus`.
 
-**On a ground station** (telemetry )
+**On a ground station** (telemetry)
 
 ```sh
 zig build viewer

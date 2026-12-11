@@ -110,6 +110,15 @@ pub inline fn quaternionRotate(q: Quaternionf, v: Vector3f) Vector3f {
     return v + @as(Vector3f, @splat(q[3])) * t + cross3f(qv, t);
 }
 
+/// Shortest-path rotation vector (axis * angle, rad) of a unit quaternion {x, y, z, w}.
+pub inline fn quaternionToRotationVector(q: Quaternionf) Vector3f {
+    const s: f64 = if (q[3] < 0) -1 else 1;
+    const v: Vector3f = .{ s * q[0], s * q[1], s * q[2] };
+    const n = length3f(v);
+    if (n < 1e-9) return @as(Vector3f, @splat(2.0)) * v;
+    return @as(Vector3f, @splat(2.0 * std.math.atan2(n, s * q[3]) / n)) * v;
+}
+
 pub inline fn quaternionToEuler(q: Quaternionf) Vector3f {
     const x, const y, const z, const w = q;
 
@@ -139,6 +148,13 @@ pub const BoxMetrics2d = struct {
     cx: f64,
     cy: f64,
     height: f64,
+};
+
+
+pub const Ibvs_vector =  struct {
+    cx: f64,
+    cy: f64,
+    height: f64, 
 };
 
 /// Normalized image errors: cx/cy in roughly [-1, 1] from image center; height in [0, 1].

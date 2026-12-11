@@ -4,6 +4,8 @@
 //! when used by a physical-device application, belongs to SerialDriver.
 //! This simulator runtime does not open a physical actuator or sensor link.
 const Auv = @import("Auv.zig");
+const Camera = @import("Camera.zig");
+const ComputerVision = @import("ComputerVision.zig");
 const math = @import("math.zig");
 const std = @import("std");
 const bc = @import("BodyControl.zig");
@@ -16,6 +18,7 @@ const Vector4 = C.Vector4;
 const Vector6 = C.Vector6;
 const DOF3 = C.DOF3;
 const thruster_count = C.thruster_count;
+const headless = false;
 
 const simulator_enabled = @import("build_options").simulator;
 const SimSession = if (simulator_enabled) @import("simulator/Session.zig") else StubSession;
@@ -24,7 +27,10 @@ const StubSession = struct {
     pub fn setThrusters(_: *@This(), _: *const [thruster_count]f32) !void {
         return error.SimulatorNotBuilt;
     }
-    pub fn nextFrame(_: *@This(), _: *Auv.Frame) !void {
+    pub fn advanceSimulation(_: *@This()) !void {
+        return error.SimulatorNotBuilt;
+    }
+    pub fn fillCameraSample(_: *@This(), _: *Camera.Sample) !void {
         return error.SimulatorNotBuilt;
     }
 };
@@ -225,6 +231,7 @@ pub const Context = struct {
     perception: C.PerceptionContext,
     control: C.ControlContext,
     mission: C.MissionContext,
+    visualizer: C.VisualizerContext,
 };
 
 pub const Protocol = IO.RoboticsProtocol;
@@ -271,6 +278,7 @@ pub const Presenter = struct {
 /// using drivers.SerialDriver with its caller-owned buffers.
 pub const Devices = struct {
     simulator: ?*SimSession = null,
+    camera: Camera.Device = .{},
     peers: ?Peers = null,
     /// Absent when the process is headless.
     presenter: ?Presenter = null,
@@ -293,21 +301,31 @@ pub const CommunicationState = struct {
 
 pub const State = struct {
     io: std.Io,
+    allocator: std.mem.Allocator,
     devices: Devices,
     communication: CommunicationState,
     context: Context,
-    /// Latest sensor frame. Perception and control read it after `receiveSensorFrames`.
+    vision: ComputerVision.State,
+    camera_sample: Camera.Sample = .{},
+    /// Latest perception frame. Control reads it after `receiveSensorFrames`.
     frame: Auv.Frame,
 };
 
-pub fn init(io: std.Io) State {
+pub fn init(io: std.Io, allocator: std.mem.Allocator) !State {
     return .{
         .io = io,
+        .allocator = allocator,
         .devices = .{},
         .communication = .{},
         .context = std.mem.zeroes(Context),
+        .vision = try ComputerVision.State.init(allocator),
         .frame = std.mem.zeroes(Auv.Frame),
     };
+}
+
+pub fn deinit(state: *State) void {
+    state.devices.camera.deinit(state.allocator);
+    state.vision.deinit();
 }
 
 /// Structural validation is performed by the schema; these checks reject nonfinite
@@ -408,8 +426,12 @@ fn receiveSensorFrames(state: *State) !void {
         var command: [thruster_count]f32 = @splat(0);
         for (state.context.control.thrusters, &command) |value, *out| out.* = @floatCast(value);
         try session.setThrusters(&command);
-        try session.nextFrame(&state.frame);
+        try session.advanceSimulation();
+        state.devices.camera.backend = .simulator;
+        state.devices.camera.simulator = session;
     }
+    try state.devices.camera.getFrame(state.io, &state.camera_sample);
+    try state.vision.update(&state.camera_sample, &state.frame);
 }
 
 fn rememberById(comptime T: type, stored: []T, len: *u8, incoming: T) void {
@@ -498,4 +520,8 @@ pub fn tick(state: *State) !void {
     try perceptionProcessing(state);
     try control(state);
     try publishTelemetry(state);
+    if(!headless){
+        try visualized(state);
+
+    }
 }

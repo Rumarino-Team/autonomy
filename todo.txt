@@ -1,0 +1,17 @@
+[] Rewrite the Controllers again
+  [] 1. Make IBVS something that is set from the mission in the same way we do with position and attitude target
+  [] 2. Make sure the rethink and refactor the object data. Unifiy them in a single entity struct
+  
+   
+
+[] Implement the FAST feature detection with ORB descriptor
+
+
+[] Create a linear piece Object avoidance  feature
+
+[] Create a map based on collection of depth map
+
+[] Make the planner both use ibvs and Positional Tracking
+
+
+

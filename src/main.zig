@@ -34,7 +34,8 @@ fn run(init: std.process.Init) !void {
         }
     }
 
-    var state = runtime.init(init.io);
+    var state = try runtime.init(init.io, allocator);
+    defer runtime.deinit(&state);
     missions.apply(&state, .hydrus);
 
     var session: SimSession = undefined;

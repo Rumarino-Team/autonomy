@@ -1,6 +1,7 @@
 //! In-process simulation session: scene ownership, physics, and mission frames.
 const std = @import("std");
 const Auv = @import("../Auv.zig");
+const Camera = @import("../Camera.zig");
 const math = @import("../math.zig");
 const Scene = @import("Scene.zig");
 const sim = @import("support.zig");
@@ -255,7 +256,7 @@ pub fn bodyStates(self: *const Session) []const runtime.BodyState {
     return self.backend.states;
 }
 
-pub fn nextFrame(self: *Session, out: *Auv.Frame) !void {
+pub fn advanceSimulation(self: *Session) !void {
     errdefer self.failed = true;
     for (0..frame_ticks) |_| {
         if (self.failed) return error.SimulationFailed;
@@ -300,24 +301,55 @@ pub fn nextFrame(self: *Session, out: *Auv.Frame) !void {
         const delay = @as(i96, @intCast(self.timestamp())) - elapsed;
         if (delay > 0) try std.Io.sleep(self.io, .fromNanoseconds(delay), .awake);
     }
+}
+
+pub fn fillCameraSample(self: *Session, sample: *Camera.Sample) !void {
     const obs = self.observation();
-    out.* = std.mem.zeroes(Auv.Frame);
-    out.timestamp = self.timestamp();
-    out.camera_pose = framePose(obs.body);
-    out.position_ok = .{ .x = obs.position_axes & 1 != 0, .y = obs.position_axes & 2 != 0, .z = obs.position_axes & 4 != 0 };
-    out.attitude_ok = .{ .x = obs.attitude_axes & 1 != 0, .y = obs.attitude_axes & 2 != 0, .z = obs.attitude_axes & 4 != 0 };
-    out.imu_quat = obs.imu;
-    out.accel = obs.accel;
-    out.gyro = obs.gyro;
-    out.pressure_depth = @floatCast(obs.depth);
-    out.pressure_depth_ok = obs.depth_ok;
-    out.image_width = obs.image_width;
-    out.image_height = obs.image_height;
+    sample.* = .{};
+    sample.timestamp = self.timestamp();
+    sample.image_width = obs.image_width;
+    sample.image_height = obs.image_height;
+    sample.accel = obs.accel;
+    sample.gyro = obs.gyro;
+    sample.imu_quat = obs.imu;
+    sample.pressure_depth = @floatCast(obs.depth);
+    sample.pressure_depth_ok = obs.depth_ok;
+    sample.ground_truth.active = true;
+    sample.ground_truth.camera_pose = framePose(obs.body);
+    sample.ground_truth.position_ok = .{
+        .x = obs.position_axes & 1 != 0,
+        .y = obs.position_axes & 2 != 0,
+        .z = obs.position_axes & 4 != 0,
+    };
+    sample.ground_truth.attitude_ok = .{
+        .x = obs.attitude_axes & 1 != 0,
+        .y = obs.attitude_axes & 2 != 0,
+        .z = obs.attitude_axes & 4 != 0,
+    };
     for (obs.objects[0..@min(obs.objects.len, Auv.Frame.max_objects)], 0..) |object, i| {
         if (object.cls > 255) return error.InvalidObjectClass;
-        out.objects[i] = .{ .bbox = .{ .pose = framePose(object.pose), .size = object.size }, .id = object.id, .cls = @intCast(object.cls) };
-        out.objects2d[i] = .{ .top_left = .{ .x = object.x0, .y = object.y0 }, .bottom_right = .{ .x = object.x1, .y = object.y1 }, .id = object.id, .cls = @intCast(object.cls) };
-        out.objects_len += 1;
-        out.objects2d_len += 1;
+        sample.ground_truth.objects[i] = .{
+            .bbox = .{ .pose = framePose(object.pose), .size = object.size },
+            .id = object.id,
+            .cls = @intCast(object.cls),
+        };
+        sample.ground_truth.objects2d[i] = .{
+            .top_left = .{ .x = object.x0, .y = object.y0 },
+            .bottom_right = .{ .x = object.x1, .y = object.y1 },
+            .id = object.id,
+            .cls = @intCast(object.cls),
+        };
+        sample.ground_truth.objects_len += 1;
+        sample.ground_truth.objects2d_len += 1;
     }
+}
+
+pub fn nextFrame(self: *Session, out: *Auv.Frame) !void {
+    try self.advanceSimulation();
+    var sample: Camera.Sample = .{};
+    try self.fillCameraSample(&sample);
+    const ComputerVision = @import("../ComputerVision.zig");
+    var cv = try ComputerVision.State.init(self.scene.allocator);
+    defer cv.deinit();
+    try cv.update(&sample, out);
 }
