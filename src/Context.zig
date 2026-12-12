@@ -136,21 +136,7 @@ pub const SensorContext = struct {
     // TODO: To Implement We should assign all Sensor data to Platforms
 
     // camera_type: CameraType, 
-    /// On Linux this aliases a driver buffer (side-by-side YUYV) and is only valid until the next frame.
-    rgb: ImageFrame,
-    // /// Null for MonocularCamera.
-    // depth: ?DepthFrame,
-    // rgb_intrinsics: CameraIntrinsics,
-    // depth_intrinsics: ?CameraIntrinsics,
-    // camera_extrinsics: Extrinsics,
-    // imu: ImuSample,
-    // imu_extrinsics: Extrinsics,
-    // imu_noise: ImuNoise,
-    // accel_bias: Vector3,
-    // gyro_bias: Vector3,
-    // pressure_pa: f64,
-    // pressure_timestamp_ns: u64,
-
+ 
     // 
 
 
@@ -176,7 +162,31 @@ pub const PerceptionContext = struct {
     estimated_depth: f64,
 
 
+    
+    // DEPTH Estimation
+
 };
+
+pub const DepthKeyFrames =  struct {
+    // TODOD
+};
+pub const VoxelFrame  = struct {
+// TODOD
+};
+pub const MeshFrame =  struct {
+
+};
+
+pub const PlanningContext = struct {
+    depth_keyframes_buffer: [10]DepthKeyFrames,
+    voxel_representation: [5]VoxelFrame,
+    mesh_representation: [5]MeshFrame,
+
+    
+
+
+};
+
 
 pub const OdometryPid = struct {
     rotation_gate: f64,

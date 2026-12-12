@@ -1,17 +1,20 @@
 
 const context = @import("Context.zig");
 const bc = @import("BodyControl.zig");
+const perception =  @import("Perception.zig");
+
 const math = @import("math.zig");
 const std = @import("std");
 const zed_enabled = @import("build_options").zed_camera;
 const zed = if (zed_enabled) @import("camera/ZedV4l2.zig") else @import("camera/ZedStub.zig");
+
+
+
+
 pub const PlatformType =  enum(u8){
     Linux,
     Simulation,
 };
-
-
-
 const fscalar : type = f64;
 const zero3: math.Vector3f = @splat(0);
 
@@ -25,7 +28,6 @@ const Configuration =  struct {
 };
 
 
-pub const default_config: Configuration = .{ .current_platform = .Linux };
 
 
 
@@ -315,25 +317,108 @@ pub fn deinit(state: *State) void {
 
 
 
+}
+
+
+pub fn Perception(state: *State) !void{
+    perception.CalculateDepth();
+    perception.CalculateVIO();
+    perception.RunYoloDetection();
+    perception.CalculateClassicalSLAM(); // Loop Closures and Graphs optimizations    
+}
+
+
+pub fn LocalPlanning(state: *State) void{
+
+    // Planning depends on the map representation
+    // I have the following ideas:
+
+    // The main data we should always saved for planning
+    // is a buffer of the source of truth data that we are going 
+    //  to save our maps or have a hierarchy cache system
+    
+    
+    generateWaypoints(depth,&candidates);
+
+    generateCandidateEdges(candidates,&edges);
+
+    generateCollisionQueries(edges,&queries);
+    spatial.queryBatch(queries,&results,execution_policy);
+    searchPath(candidates,edges,results);
+
+
+
+}
+
+
+pub fn MicroController(state: *State) !void{
+    switch (state.config.current_platform) {
+        .Linux => {},
+        .Simulation => {}
+    }
+
+}
+
+
+
+pub fn Networking(state: *State) !void {
+    switch (state.config.current_platform) {
+        .Linux => {
+            PollData();
+            SendData();
+        },
+        .Simulation =>{
+            SimulatedPollData();
+            SimulatedSendData();
+        }
+    }
+}
+
+
+pub fn Rendering(state: *State) !void {
+    if(rendering_enabled){
+        // Visualizer.tick() 
+    }
+}
+
+
+
 
 
 pub fn tick( state: *State) !void{
-    // try init(state)            // We have to initialize data somewhere I guess
-    // try receiveSensorFrames(state);// TODO: v4l2 and Other Drivers as we want to expand
-    // try Localization(state);       // TODO: IMPLEMENT AI SLAM > Classical SLAM > VIO > Depth Images
+    // std.Io.Clock.now(clock: Clock, io: Io)
+    try init(state);            // We have to initialize data somewhere I guess
     // try Mapping(state);            // TODO: Mapping  Strategy: Saving Depth Images in a buffer and convert them
                                       //       to Point Clouds , Voxels, ESDF, Meshes or Depth Images instant projections with unify spaces
     //  try Planning(state);          // TODO: Piece Linear Local Planning First For submarines we dont need to consider other things                                 
     // try perceptionProcessing(state); //TOO:  YOLO
     try receiveSensorFrame(state);
+    // try Localization(state);       // TODO: IMPLEMENT AI SLAM > Classical SLAM > VIO > Depth Images
+    try Perception(state);
+    try LocalPlanning(state);
     try control(state);
 
-    // try MicroController(state);    // TODO: Send data through UART to Motors
-
-    // try Networking(state)          // TODO: Networking Interactions  Send and receive data.            
+    try MicroController(state);    // TODO: Send data through UART to Motors
 
     // Optional Render GUI (state);
+    try Rendering(state);
+    try Networking(state);          // TODO: Networking Interactions  Send and receive data.            
 
+}
+
+
+pub fn tick_core2(state: *State)void {
+
+    //  The idea of this is to have another routine for 
+    // Another core. Implementing a ThreadPool that is a assigned to the number
+    //  of Physical Workers Cores in the CPU
+
+    //  We can coordinate and syncronize work between ticks. 
+    //  Ideally we should have have a double buffer swap buffer approach for data syncronization
+
+
+    // Also We should try to not put importants things into here.
+    //  I' expecting to run in parallel otehr computer Vision things only
 
 
 }
