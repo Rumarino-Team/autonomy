@@ -10,6 +10,11 @@ const zed = if (zed_enabled) @import("camera/ZedV4l2.zig") else @import("camera/
 
 
 
+const visualizer =  @import("visualizer/visualizer.zig");
+const sensors  =  @import("sensors/sensors.zig");
+const perception =  @import("perception/perception.zig");
+const microcontroller =  @import("microcontroller/micro.zig");
+const controller  =  @import("controller.zig");
 
 pub const PlatformType =  enum(u8){
     Linux,
@@ -32,6 +37,8 @@ const Configuration =  struct {
 
 
 pub const State = struct {
+    simulator: context.SimulationWorldContext, //TODO: We need to specialize this in Comptime
+    visualizer: context.VisualizerContext, // TODO: We need to specialize this in Comptime 
     sensor: context.SensorContext,
     control: context.ControlContext,
     perception: context.PerceptionContext,
@@ -253,7 +260,7 @@ pub fn controlUpdate(state: *State) []f64 {
 
 
 
-pub fn receiveSensorFrame(state: *State) !void{
+pub fn ReceiveSensor(state: *State) !void{
     switch(state.sensor.platform_data)  {
         .Linux => |*v4l2| try captureV4l2Frame(&state.sensor, v4l2),
         .Simulation => {},
@@ -300,24 +307,9 @@ fn openV4l2(sensor: *context.SensorContext, device_path: []const u8) !void {
     sensor.platform_data = .{ .Linux = v4l2 };
 }
 
-pub fn init(state: *State) !void{
-    // TODO: INIT the State Structs Specially Configuration should happen here
-    switch (state.config.current_platform) {
-        .Linux => try openV4l2(&state.sensor, state.config.camera_device),
-        .Simulation => state.sensor.platform_data = .{ .Simulation = .{} },
-    }
-}
-
-pub fn deinit(state: *State) void {
-    switch (state.sensor.platform_data) {
-        .Linux => |*v4l2| zed.close(v4l2.fd, v4l2.buffers[0..v4l2.buffer_len], v4l2.streaming),
-        .Simulation => {},
-    }
-}
 
 
 
-}
 
 
 pub fn Perception(state: *State) !void{
@@ -364,7 +356,7 @@ pub fn MicroController(state: *State) !void{
 pub fn Networking(state: *State) !void {
     switch (state.config.current_platform) {
         .Linux => {
-            PollData();
+            PollData(); // TODO: implement Networking IO system calls 
             SendData();
         },
         .Simulation =>{
@@ -375,7 +367,7 @@ pub fn Networking(state: *State) !void {
 }
 
 
-pub fn Rendering(state: *State) !void {
+pub fn Visualize(state: *State) !void {
     if(rendering_enabled){
         // Visualizer.tick() 
     }
@@ -384,25 +376,56 @@ pub fn Rendering(state: *State) !void {
 
 
 
+pub fn init(state: *State) !void{
+    // TODO: INIT the State Structs Specially Configuration should happen here
+    switch (state.config.current_platform) {
+        .Linux => try openV4l2(&state.sensor, state.config.camera_device),
+        .Simulation => state.sensor.platform_data = .{ .Simulation = .{} },
+    }
+}
+
+pub fn deinit(state: *State) void {
+    switch (state.sensor.platform_data) {
+        .Linux => |*v4l2| zed.close(v4l2.fd, v4l2.buffers[0..v4l2.buffer_len], v4l2.streaming),
+        .Simulation => {},
+    }
+}
+
+
+pub fn SimulationWorldTick(state: *State) !void{
+
+    // Functions from old implementation TODO: We need to port it to the new code
+    // There is no Frame abstractions in this code.
+
+    // pub fn nextFrame(self: *Session, out: *Auv.Frame) !void {
+    // try self.advanceSimulation();
+    // var sample: Camera.Sample = .{};
+    // try self.fillCameraSample(&sample);
+    // const ComputerVision = @import("../ComputerVision.zig");
+    // var cv = try ComputerVision.State.init(self.scene.allocator);
+    // defer cv.deinit();
+    // try cv.update(&sample, out);
+    for (state.simulator.) |force| forces.evaluate(force, self) catch |err| {
+        std.log.warn("simulator step failed: {s}", .{@errorName(err)});
+            self.failed = true;
+            return error.SimulationFailed;
+        };
+
+
+
+
+}
+
 
 pub fn tick( state: *State) !void{
-    // std.Io.Clock.now(clock: Clock, io: Io)
-    try init(state);            // We have to initialize data somewhere I guess
-    // try Mapping(state);            // TODO: Mapping  Strategy: Saving Depth Images in a buffer and convert them
-                                      //       to Point Clouds , Voxels, ESDF, Meshes or Depth Images instant projections with unify spaces
-    //  try Planning(state);          // TODO: Piece Linear Local Planning First For submarines we dont need to consider other things                                 
-    // try perceptionProcessing(state); //TOO:  YOLO
-    try receiveSensorFrame(state);
-    // try Localization(state);       // TODO: IMPLEMENT AI SLAM > Classical SLAM > VIO > Depth Images
+    try SimulationWorldTick(state);
+    try ReceiveSensor(state);
     try Perception(state);
     try LocalPlanning(state);
     try control(state);
-
     try MicroController(state);    // TODO: Send data through UART to Motors
-
-    // Optional Render GUI (state);
-    try Rendering(state);
-    try Networking(state);          // TODO: Networking Interactions  Send and receive data.            
+    try Networking(state);  // TODO: Networking Interactions  Send and receive data.            
+    try Visualize(state);  // Optional Render GUI (state);
 
 }
 
@@ -417,8 +440,13 @@ pub fn tick_core2(state: *State)void {
     //  Ideally we should have have a double buffer swap buffer approach for data syncronization
 
 
-    // Also We should try to not put importants things into here.
-    //  I' expecting to run in parallel otehr computer Vision things only
+    // Also We should try to not put importants things in  here.
+    //  I'm expecting to run in parallel otehr computer Vision things only
 
+
+    // Before putting things in another threads you have to submit a 
+    //  diagram that explains  sequence diagram and Scheduling diagram of the algorithms
+    //  it has to be documented that the algorithm is actually parallel
+    //  and bring performance improvements into the system.
 
 }

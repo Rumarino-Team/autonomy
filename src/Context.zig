@@ -319,3 +319,64 @@ pub const MissionContext = struct {
         return self.step_text[0..@min(self.step_len, step_text_len)];
     }
 };
+
+const abi =  @import("simulator/Abi.zig");
+const Scene = @import("simulator/Scene.zig");
+const MujocoBackend =  @import("simulator/mujoco.zig");
+const runtime =  abi.runtime;
+const compile =  abi.compile;
+
+const mj = @import("mujoco_c");
+
+pub const MujocoBackendData  =  struct {
+    source: *const Scene,
+    allocator: std.mem.Allocator,
+    model: ?*mj.mjModel = null,
+    data: ?*mj.mjData = null,
+    body_ids: []c_int = &.{},
+    states: []runtime.BodyState = &.{},
+    contacts: std.ArrayList(runtime.Contact) = .empty,
+
+};
+
+pub const Force = enum { gravity, hydrodynamics, thrusters };
+
+
+
+pub const SimulationWorldContext  = struct  {
+    robot_catalog: compile.RobotCatalog,
+    scene_catalog: compile.SceneCatalog,
+
+
+
+    // SETTINGS DATA
+    dt_numerator: u32 = 1,
+    dt_denominator: u32 = 360,
+    integrator: Integrator = .default,
+    hydro_period: u32 = 7,
+    gravity: Vec3 = .{ 0, 0, 9.81 },
+    current: Vec3 = @splat(0),
+    water_density: f64 = 1025,
+    bounds: Bounds = .{},
+
+    // OLD SCENES DATA
+    allocator: std.mem.Allocator,
+    robot_catalog: *const compile.RobotCatalog,
+    objects: []const compile.BodySlot,
+    robot_spawn_pose: ?runtime.Pose = null,
+    thruster_len: u8,
+    sensor_len: u8,
+    routing: runtime.Routing,
+    forces: []const runtime.Force = &.{ .gravity, .hydrodynamics, .thrusters },
+    //OLD SCENES DATA LAYOUT
+        
+    
+    
+    
+    backend: MujocoBackend,
+    wrenches: []runtime.Wrench,
+    fluid: []runtime.Wrench,
+    previous_linear: []compile.Vec3f,
+    previous_angular: []compile.Vec3f,
+    rotors: []runtime.RotorState,
+};
