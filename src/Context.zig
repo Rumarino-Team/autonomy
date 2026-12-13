@@ -1,5 +1,7 @@
 const math = @import("math.zig");
 const std = @import("std");
+const micro = @import("microcontroller/micro.zig");
+const protocol = @import("microcontroller/protocol.zig");
 
 pub const Vector3 = math.Vector3f; // Position and rotation
 pub const Vector2 = math.Vector2f; // 2d image points
@@ -120,11 +122,30 @@ pub const V4l2Data =  struct {
  held_index: ?u32,
 };
 
+/// Simulator ground truth carried with a sensor sample.
+pub const GroundTruth = struct {
+    active: bool = false,
+    camera_pose: math.Pose = .{ .pos = @splat(0), .quat = .{ 0, 0, 0, 1 } },
+    position_ok: AxisOk = @splat(false),
+    attitude_ok: AxisOk = @splat(false),
+    objects_len: u8 = 0,
+    objects: [max_objects]Object = undefined,
+};
+
 pub const SensorSimulatedData =  struct{
 // Fill with the data of the simulation 
 // In my arquitecture I think that Simulation things
 // Should be more of a platform rather than a separated object
 // In the applications.
+    timestamp_ns: u64 = 0,
+    image_width: u32 = 0,
+    image_height: u32 = 0,
+    accel: Vector3 = @splat(0),
+    gyro: Vector3 = @splat(0),
+    imu_quat: Vector4 = .{ 0, 0, 0, 1 },
+    pressure_depth: f64 = 0,
+    pressure_depth_ok: bool = false,
+    ground_truth: GroundTruth = .{},
 };
 
 pub const PlatformData = union(PlatformType){
@@ -155,6 +176,35 @@ pub const SensorContext = struct {
 
 pub const VisualizerContext = struct {
     enabled: bool = false,
+};
+
+/// Serial link with the thruster microcontroller. `serial` is null when no device is configured.
+pub const MicroControllerContext = struct {
+    io: std.Io = undefined,
+    serial: ?micro.SerialDriver = null,
+    tx_buffer: [micro.ThrusterCommand.size]u8 = undefined,
+    /// Partial firmware reply, accumulated across ticks.
+    reply: [micro.max_reply_size]u8 = undefined,
+    reply_len: u8 = 0,
+    /// Set once the firmware sends its ready packet after its startup delay.
+    ready: bool = false,
+    last_error: ?micro.FirmwareError = null,
+    last_error_detail: u8 = 0,
+    sent_commands: u32 = 0,
+    /// Ticks whose command was skipped because the previous one was still being written.
+    skipped_commands: u32 = 0,
+    bad_replies: u32 = 0,
+};
+
+/// UDP link with the visualizer. `socket` is null when no visualizer host is configured.
+pub const NetworkingContext = struct {
+    io: std.Io = undefined,
+    socket: ?std.Io.net.Socket = null,
+    /// Visualizer address; datagrams from any other sender are dropped.
+    visualizer: std.Io.net.IpAddress = undefined,
+    received_packets: u32 = 0,
+    rejected_packets: u32 = 0,
+    send_errors: u32 = 0,
 };
 
 
@@ -415,11 +465,18 @@ pub const Configuration = struct {
     sim_robot: []const u8 = "hydrus",
     sim_scene: []const u8 = "robosub_course",
     sim_realtime: bool = false,
+    /// IP literal of the visualizer; null leaves networking off.
+    visualizer_host: ?[]const u8 = null,
+    /// Thruster microcontroller tty (for example /dev/ttyACM0); null leaves the serial link off.
+    serial_device: ?[:0]const u8 = null,
+    serial_baud: u32 = protocol.serial_baud,
 };
 
 pub const State = struct {
     simulator: SimulationWorldContext, //TODO: We need to specialize this in Comptime
     visualizer: VisualizerContext, // TODO: We need to specialize this in Comptime
+    networking: NetworkingContext,
+    micro: MicroControllerContext,
     sensor: SensorContext,
     control: ControlContext,
     perception: PerceptionContext,
@@ -432,6 +489,10 @@ pub const State = struct {
 pub fn initState(state: *State, config: Configuration) void {
     state.config = config;
     state.visualizer = .{};
+    // The socket is opened by networking.init.
+    state.networking = .{};
+    // The serial port is opened by micro.init.
+    state.micro = .{};
     // Platform data is opened by sensors.init.
     state.sensor = .{ .platform_data = .{ .Simulation = .{} } };
     state.control = std.mem.zeroes(ControlContext);

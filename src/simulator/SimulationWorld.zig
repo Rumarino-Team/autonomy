@@ -6,7 +6,6 @@ const mj = @import("mujoco_c");
 const abi = @import("Abi.zig");
 const math = @import("../math.zig");
 const context = @import("../Context.zig");
-const Camera = @import("../sensors/sensors.zig");
 const runtime = abi.runtime;
 const compile = abi.compile;
 const Io = std.Io;
@@ -447,42 +446,6 @@ pub fn SimulationWorldTick(state: *State) !void {
     }
 }
 
-pub fn fillCameraSample(world: *const World, sample: *Camera.Sample) !void {
-    const obs = world.observation;
-    sample.* = .{};
-    sample.timestamp = timestamp(world);
-    sample.image_width = obs.image_width;
-    sample.image_height = obs.image_height;
-    sample.accel = obs.accel;
-    sample.gyro = obs.gyro;
-    sample.imu_quat = obs.imu;
-    sample.pressure_depth = @floatCast(obs.depth);
-    sample.pressure_depth_ok = obs.depth_ok;
-    sample.ground_truth.active = true;
-    sample.ground_truth.camera_pose = obs.body;
-    sample.ground_truth.position_ok = .{
-        obs.position_axes & 1 != 0,
-        obs.position_axes & 2 != 0,
-        obs.position_axes & 4 != 0,
-    };
-    sample.ground_truth.attitude_ok = .{
-        obs.attitude_axes & 1 != 0,
-        obs.attitude_axes & 2 != 0,
-        obs.attitude_axes & 4 != 0,
-    };
-    for (obs.objects[0..@min(obs.objects.len, context.max_objects)], 0..) |object, i| {
-        if (object.cls > 255) return error.InvalidObjectClass;
-        sample.ground_truth.objects[i] = .{
-            .bbox = .{ .pose = object.pose, .size = object.size },
-            .top_left = .{ .x = object.x0, .y = object.y0 },
-            .bottom_right = .{ .x = object.x1, .y = object.y1 },
-            .id = object.id,
-            .cls = @intCast(object.cls),
-        };
-        sample.ground_truth.objects_len += 1;
-    }
-}
-
 pub fn bodyStates(world: *const World) []const runtime.BodyState {
     return world.states;
 }
@@ -502,7 +465,8 @@ fn timestep(world: *const World) f64 {
     return @as(f64, @floatFromInt(world.dt_numerator)) / @as(f64, @floatFromInt(world.dt_denominator));
 }
 
-fn timestamp(world: *const World) u64 {
+/// Simulated time of the current tick, in nanoseconds.
+pub fn timestamp(world: *const World) u64 {
     return @intCast(@as(u128, world.tick) * world.dt_numerator * 1_000_000_000 / world.dt_denominator);
 }
 

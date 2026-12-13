@@ -1,43 +1,24 @@
 //! Proteus thruster firmware for the ATmega328P (Arduino Uno, 16 MHz).
-//! Same protocol and Timer1 pulse scheduler as Proteus.ino, with no Arduino
-//! core and no MicroZig. Registers are the datasheet data-space addresses.
+//! Speaks the serial protocol in src/microcontroller/protocol.zig, shared with
+//! the runtime. No Arduino core and no MicroZig. Registers are the datasheet
+//! data-space addresses.
 //!
 //! The Timer1 servo pulse scheduler is derived from Arduino's Servo library
 //! AVR implementation, Copyright (c) 2009 Michael Margolis.
 //! SPDX-License-Identifier: LGPL-2.1-or-later
 
-const cpu_hz: u32 = 16_000_000;
-const thruster_count: u8 = 6;
+const protocol = @import("proteus_protocol");
 
-const sync_byte_0: u8 = 0xA5;
-const sync_byte_1: u8 = 0x5A;
-const ready_reply_type: u8 = 0x80;
-const error_reply_type: u8 = 0xE0;
-const serial_baud: u32 = 115200;
-const command_timeout_ms: u32 = 500;
+const cpu_hz: u32 = 16_000_000;
+const thruster_count = protocol.thruster_count;
+const command_timeout_ms = protocol.command_timeout_ms;
 const startup_delay_ms: u32 = 5000;
 
-const float_size: u8 = 4;
-const header_size: u8 = 3;
-const crc_size: u8 = 2;
-const max_packet_size: u8 = header_size + float_size * thruster_count + crc_size;
-const ready_reply_size: u8 = 5;
-const error_reply_size: u8 = 7;
-
-const command_min: f32 = -1.0;
-const command_max: f32 = 1.0;
 const pulse_neutral_us: u16 = 1500;
 const pulse_delta_us: f32 = 100.0;
 const servo_refresh_us: u16 = 20000;
 const servo_prescaler: u32 = 8;
 const servo_write_trim_us: u16 = 2;
-
-const ErrorCode = enum(u8) {
-    invalid_crc = 1,
-    invalid_value = 2,
-    invalid_count = 4,
-    command_timeout = 9,
-};
 
 // Arduino D7, D6, D3, D2, D4, D5. All six are PORTD bits.
 const thruster_masks = [thruster_count]u8{
@@ -76,7 +57,7 @@ const rx_mask: u8 = rx_buffer_size - 1;
 var thruster_pulse_ticks: [thruster_count]u16 = @splat(0);
 var active_thruster_pulse: i8 = -1;
 
-var packet_buffer: [max_packet_size]u8 = undefined;
+var packet_buffer: [protocol.ThrusterCommand.size]u8 = undefined;
 var packet_length: u8 = 0;
 var expected_packet_length: u8 = 0;
 var last_valid_command_ms: u32 = 0;
@@ -228,6 +209,7 @@ fn serialWrite(bytes: []const u8) void {
 
 /// 115200 8N1, U2X on, UBRR 16. That is Arduino's setting at 16 MHz.
 fn serialBegin() void {
+    comptime if (protocol.serial_baud != 115200) @compileError("UBRR 16 is only valid for 115200 baud");
     io8(ucsr0a).* = 1 << 1;
     io8(ubrr0h).* = 0;
     io8(ubrr0l).* = 16;
@@ -235,64 +217,15 @@ fn serialBegin() void {
     io8(ucsr0b).* = (1 << 7) | (1 << 4) | (1 << 3);
 }
 
-fn readU16LE(data: []const u8) u16 {
-    return @as(u16, data[0]) | (@as(u16, data[1]) << 8);
-}
-
-fn readF32LE(data: []const u8) f32 {
-    const bits: u32 = @as(u32, data[0]) |
-        (@as(u32, data[1]) << 8) |
-        (@as(u32, data[2]) << 16) |
-        (@as(u32, data[3]) << 24);
-    return @bitCast(bits);
-}
-
-fn isFinite(value: f32) bool {
-    const bits: u32 = @bitCast(value);
-    return bits & 0x7f80_0000 != 0x7f80_0000;
-}
-
-fn crc16Ccitt(data: []const u8) u16 {
-    var crc: u16 = 0xFFFF;
-    for (data) |byte| {
-        crc ^= @as(u16, byte) << 8;
-        var bit: u8 = 0;
-        while (bit < 8) : (bit += 1) {
-            crc = if (crc & 0x8000 != 0) (crc << 1) ^ 0x1021 else crc << 1;
-        }
-    }
-    return crc;
-}
-
-fn writeCrc(packet: []u8) void {
-    const crc = crc16Ccitt(packet[2 .. packet.len - crc_size]);
-    packet[packet.len - crc_size] = @truncate(crc);
-    packet[packet.len - 1] = @truncate(crc >> 8);
-}
-
 fn sendReadyPacket() void {
-    var packet = [ready_reply_size]u8{
-        sync_byte_0,
-        sync_byte_1,
-        ready_reply_type,
-        0,
-        0,
-    };
-    writeCrc(&packet);
+    var packet: [protocol.ReadyReply.size]u8 = undefined;
+    protocol.ReadyReply.encode(&packet);
     serialWrite(&packet);
 }
 
-fn sendErrorPacket(error_code: ErrorCode, detail: u8) void {
-    var packet = [error_reply_size]u8{
-        sync_byte_0,
-        sync_byte_1,
-        error_reply_type,
-        @intFromEnum(error_code),
-        detail,
-        0,
-        0,
-    };
-    writeCrc(&packet);
+fn sendErrorPacket(error_code: protocol.ErrorCode, detail: u8) void {
+    var packet: [protocol.ErrorReply.size]u8 = undefined;
+    (protocol.ErrorReply{ .code = error_code, .detail = detail }).encode(&packet);
     serialWrite(&packet);
 }
 
@@ -311,31 +244,23 @@ fn roundPulseOffset(thrust: f32) i32 {
 }
 
 fn applyThrusterPacket() void {
-    const count = packet_buffer[2];
-    const received_crc = readU16LE(packet_buffer[expected_packet_length - 2 .. expected_packet_length]);
-    const calculated_crc = crc16Ccitt(packet_buffer[2 .. expected_packet_length - 2]);
-    if (received_crc != calculated_crc) {
-        neutralizeThrusters();
-        sendErrorPacket(.invalid_crc, 0);
-        return;
-    }
-
-    var thrust_values: [thruster_count]f32 = undefined;
-    var index: u8 = 0;
-    while (index < count) : (index += 1) {
-        const offset = header_size + float_size * index;
-        const thrust = readF32LE(packet_buffer[offset..][0..float_size]);
-        if (!isFinite(thrust) or thrust < command_min or thrust > command_max) {
+    const command = switch (protocol.ThrusterCommand.decode(&packet_buffer)) {
+        .command => |command| command,
+        .invalid_crc => {
+            neutralizeThrusters();
+            sendErrorPacket(.invalid_crc, 0);
+            return;
+        },
+        .invalid_value => |index| {
             neutralizeThrusters();
             sendErrorPacket(.invalid_value, index);
             return;
-        }
-        thrust_values[index] = thrust;
-    }
+        },
+    };
 
-    index = 0;
-    while (index < count) : (index += 1) {
-        const pulse: i32 = pulse_neutral_us + roundPulseOffset(thrust_values[index]);
+    var index: u8 = 0;
+    while (index < thruster_count) : (index += 1) {
+        const pulse: i32 = pulse_neutral_us + roundPulseOffset(command.thrust[index]);
         writeThrusterMicroseconds(index, @intCast(pulse));
     }
     last_valid_command_ms = millis();
@@ -345,7 +270,7 @@ fn applyThrusterPacket() void {
 
 fn consumeSerialByte(value: u8) void {
     if (packet_length == 0) {
-        if (value == sync_byte_0) {
+        if (value == protocol.sync_byte_0) {
             packet_buffer[packet_length] = value;
             packet_length += 1;
         }
@@ -353,10 +278,10 @@ fn consumeSerialByte(value: u8) void {
     }
 
     if (packet_length == 1) {
-        if (value == sync_byte_1) {
+        if (value == protocol.sync_byte_1) {
             packet_buffer[packet_length] = value;
             packet_length += 1;
-        } else if (value != sync_byte_0) {
+        } else if (value != protocol.sync_byte_0) {
             packet_length = 0;
         }
         return;
@@ -364,7 +289,7 @@ fn consumeSerialByte(value: u8) void {
 
     packet_buffer[packet_length] = value;
     packet_length += 1;
-    if (packet_length == header_size) {
+    if (packet_length == protocol.header_size) {
         const count = packet_buffer[2];
         if (count != thruster_count) {
             neutralizeThrusters();
@@ -373,7 +298,7 @@ fn consumeSerialByte(value: u8) void {
             expected_packet_length = 0;
             return;
         }
-        expected_packet_length = header_size + float_size * count + crc_size;
+        expected_packet_length = protocol.ThrusterCommand.size;
     }
 
     if (expected_packet_length != 0 and packet_length == expected_packet_length) {

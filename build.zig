@@ -155,14 +155,13 @@ pub fn build(b: *std.Build) !void {
     const test_step = b.step("test", "Run tests");
     test_step.dependOn(&run_exe_tests.step);
 
-    const firmware_tests = b.addExecutable(.{
-        .name = "firmware_test",
-        .root_module = b.createModule(.{ .target = target, .optimize = optimize, .link_libc = true, .link_libcpp = true }),
-    });
-    firmware_tests.root_module.addIncludePath(b.path("tests/firmware_stubs"));
-    firmware_tests.root_module.addCSourceFile(.{ .file = b.path("tests/firmware_test.cpp"), .flags = &.{ "-std=c++17", "-Wall", "-Wextra", "-Werror" } });
-    const run_firmware_tests = b.addRunArtifact(firmware_tests);
-    test_step.dependOn(&run_firmware_tests.step);
+    const protocol_tests = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("src/microcontroller/protocol.zig"),
+        .target = target,
+        .optimize = optimize,
+    }) });
+    const run_protocol_tests = b.addRunArtifact(protocol_tests);
+    test_step.dependOn(&run_protocol_tests.step);
 
     const runtimev2_module = b.createModule(.{
         .root_source_file = b.path("src/runtimev2.zig"),
@@ -214,18 +213,6 @@ pub fn build(b: *std.Build) !void {
         test_step.dependOn(&run_rtp_tests.step);
     }
 
-    const arduino_cli = b.option([]const u8, "arduino-cli", "Arduino CLI executable") orelse "arduino-cli";
-    const arduino_fqbn = b.option([]const u8, "arduino-fqbn", "Arduino board FQBN") orelse "arduino:avr:uno";
-    const arduino_compile = b.addSystemCommand(&.{ arduino_cli, "compile", "--fqbn", arduino_fqbn });
-    arduino_compile.addDirectoryArg(b.path("arduino/sketches/Proteus"));
-    // Incremental watch for Arduino sketch edits (API varies by Zig version).
-    if (@hasDecl(std.Build.Step, "addDirectoryWatchInput")) {
-        _ = try arduino_compile.step.addDirectoryWatchInput(b.path("arduino/sketches/Proteus"));
-    }
-
-    const arduino_step = b.step("arduino", "Compile the Proteus Arduino sketch");
-    arduino_step.dependOn(&arduino_compile.step);
-
     const proteus_target = b.resolveTargetQuery(.{
         .cpu_arch = .avr,
         .cpu_model = .{ .explicit = &std.Target.avr.cpu.atmega328p },
@@ -236,13 +223,17 @@ pub fn build(b: *std.Build) !void {
         .name = "proteus",
         .use_llvm = true,
         .root_module = b.createModule(.{
-            .root_source_file = b.path("arduino/sketches/Proteus/Proteus.zig"),
+            .root_source_file = b.path("src/arduino/sketches/Proteus/Proteus.zig"),
             .target = proteus_target,
             .optimize = .ReleaseSmall,
             .single_threaded = true,
             .link_libc = false,
             .error_tracing = false,
             .pic = false,
+            .imports = &.{.{
+                .name = "proteus_protocol",
+                .module = b.createModule(.{ .root_source_file = b.path("src/microcontroller/protocol.zig") }),
+            }},
         }),
     });
     const proteus_link = b.addSystemCommand(&.{ "avr-gcc", "-mmcu=atmega328p", "-Os" });

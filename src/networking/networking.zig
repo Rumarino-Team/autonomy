@@ -259,20 +259,95 @@ pub fn udpTryReceive(io: std.Io, socket: std.Io.net.Socket, buffer: []u8) !?std.
     return packet;
 }
 
-fn PollData() void {}
-fn SendData() void {}
-fn SimulatedPollData() void {}
-fn SimulatedSendData() void {}
+/// The robot listens here; the visualizer sends commands to this port.
+pub const robot_port: u16 = 7101;
+/// The visualizer listens here; the robot sends telemetry to this port.
+pub const visualizer_port: u16 = 7111;
+/// Bounds the work one tick spends on incoming commands.
+const max_packets_per_poll = 32;
+
+/// Opens the visualizer link when `config.visualizer_host` is set.
+pub fn init(state: *State, io: std.Io) !void {
+    const net = &state.networking;
+    net.io = io;
+    const host = state.config.visualizer_host orelse return;
+    const peer = try udpOpenPeer(io, host, robot_port, visualizer_port);
+    net.socket = peer.socket;
+    net.visualizer = peer.destination;
+}
+
+pub fn deinit(state: *State) void {
+    const net = &state.networking;
+    if (net.socket) |socket| socket.close(net.io);
+    net.socket = null;
+}
+
+/// Applies the visualizer's control and mission commands received since the last tick.
+/// Corrupt packets and packets from other senders are counted and dropped, never fatal.
+fn PollData(state: *State) void {
+    const net = &state.networking;
+    const socket = net.socket orelse return;
+    // One extra byte so an oversized datagram shows up as truncated instead of fitting.
+    var buffer: [@max(ControlCommand.size, MissionCommand.size) + 1]u8 = undefined;
+    for (0..max_packets_per_poll) |_| {
+        const message = udpTryReceive(net.io, socket, &buffer) catch {
+            net.rejected_packets += 1;
+            continue;
+        } orelse return;
+        if (!message.from.eql(&net.visualizer) or message.data.len == 0) {
+            net.rejected_packets += 1;
+            continue;
+        }
+        const kind = std.enums.fromInt(PacketKind, message.data[0]) orelse {
+            net.rejected_packets += 1;
+            continue;
+        };
+        switch (kind) {
+            .control_command => if (ControlCommand.decode(message.data)) |command| command.apply(state) else |_| {
+                net.rejected_packets += 1;
+                continue;
+            },
+            .mission_command => if (MissionCommand.decode(message.data)) |command| command.apply(state) else |_| {
+                net.rejected_packets += 1;
+                continue;
+            },
+            .telemetry => {
+                net.rejected_packets += 1;
+                continue;
+            },
+        }
+        net.received_packets += 1;
+    }
+}
+
+/// Sends this tick's telemetry to the visualizer. A lost datagram is counted, not fatal.
+fn SendData(state: *State) void {
+    const net = &state.networking;
+    const socket = net.socket orelse return;
+    var packet: [Telemetry.size]u8 = undefined;
+    Telemetry.fromState(state).encode(&packet);
+    socket.send(net.io, &net.visualizer, &packet) catch {
+        net.send_errors += 1;
+    };
+}
+
+/// The simulated robot talks to the visualizer over the same UDP link as the real one.
+fn SimulatedPollData(state: *State) void {
+    PollData(state);
+}
+fn SimulatedSendData(state: *State) void {
+    SendData(state);
+}
 
 pub fn Networking(state: *State) !void {
     switch (state.config.current_platform) {
         .Linux => {
-            PollData(); // TODO: implement Networking IO system calls
-            SendData();
+            PollData(state); // TODO: implement Networking IO system calls
+            SendData(state);
         },
         .Simulation => {
-            SimulatedPollData();
-            SimulatedSendData();
+            SimulatedPollData(state);
+            SimulatedSendData(state);
         },
     }
 }

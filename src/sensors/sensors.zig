@@ -240,14 +240,7 @@ pub const Sample = struct {
     ground_truth: GroundTruth = .{},
 };
 
-pub const GroundTruth = struct {
-    active: bool = false,
-    camera_pose: math.Pose = .{ .pos = @splat(0), .quat = .{ 0, 0, 0, 1 } },
-    position_ok: context.AxisOk = @splat(false),
-    attitude_ok: context.AxisOk = @splat(false),
-    objects_len: u8 = 0,
-    objects: [context.max_objects]context.Object = undefined,
-};
+pub const GroundTruth = context.GroundTruth;
 
 /// Raw stereo capture and IMU samples. No detection or pose estimation.
 pub const Device = struct {
@@ -283,7 +276,17 @@ pub const Device = struct {
             .simulator => {
                 if (!simulator_enabled) return error.CameraNotConfigured;
                 const session = self.simulator orelse return error.CameraNotConfigured;
-                try SimulationWorld.fillCameraSample(session, sample);
+                var sim: context.SensorSimulatedData = .{};
+                try captureSimulation(&sim, session);
+                sample.timestamp = sim.timestamp_ns;
+                sample.image_width = sim.image_width;
+                sample.image_height = sim.image_height;
+                sample.accel = sim.accel;
+                sample.gyro = sim.gyro;
+                sample.imu_quat = sim.imu_quat;
+                sample.pressure_depth = sim.pressure_depth;
+                sample.pressure_depth_ok = sim.pressure_depth_ok;
+                sample.ground_truth = sim.ground_truth;
                 _ = io;
             },
             .zed_v4l2 => {
@@ -320,6 +323,44 @@ pub fn captureV4l2Frame(sensor: *context.SensorContext, v4l2: *context.V4l2Data)
     };
 }
 
+/// Reads the simulated IMU, pressure, and camera ground truth of the current tick into `sim`.
+pub fn captureSimulation(sim: *context.SensorSimulatedData, world: *const context.SimulationWorldContext) !void {
+    if (!simulator_enabled) return error.SimulatorNotBuilt;
+    const obs = world.observation;
+    sim.* = .{};
+    sim.timestamp_ns = SimulationWorld.timestamp(world);
+    sim.image_width = obs.image_width;
+    sim.image_height = obs.image_height;
+    sim.accel = obs.accel;
+    sim.gyro = obs.gyro;
+    sim.imu_quat = obs.imu;
+    sim.pressure_depth = @floatCast(obs.depth);
+    sim.pressure_depth_ok = obs.depth_ok;
+    sim.ground_truth.active = true;
+    sim.ground_truth.camera_pose = obs.body;
+    sim.ground_truth.position_ok = .{
+        obs.position_axes & 1 != 0,
+        obs.position_axes & 2 != 0,
+        obs.position_axes & 4 != 0,
+    };
+    sim.ground_truth.attitude_ok = .{
+        obs.attitude_axes & 1 != 0,
+        obs.attitude_axes & 2 != 0,
+        obs.attitude_axes & 4 != 0,
+    };
+    for (obs.objects[0..@min(obs.objects.len, context.max_objects)], 0..) |object, i| {
+        if (object.cls > 255) return error.InvalidObjectClass;
+        sim.ground_truth.objects[i] = .{
+            .bbox = .{ .pose = object.pose, .size = object.size },
+            .top_left = .{ .x = object.x0, .y = object.y0 },
+            .bottom_right = .{ .x = object.x1, .y = object.y1 },
+            .id = object.id,
+            .cls = @intCast(object.cls),
+        };
+        sim.ground_truth.objects_len += 1;
+    }
+}
+
 fn openV4l2(sensor: *context.SensorContext, device_path: []const u8) !void {
     if (!zed_enabled) return error.ZedCameraNotBuilt;
     const device = try zed.ZedV4l2.open(device_path);
@@ -354,6 +395,6 @@ pub fn deinit(state: *State) void {
 pub fn ReceiveSensor(state: *State) !void {
     switch (state.sensor.platform_data) {
         .Linux => |*v4l2| try captureV4l2Frame(&state.sensor, v4l2),
-        .Simulation => {},
+        .Simulation => |*sim| try captureSimulation(sim, &state.simulator),
     }
 }

@@ -17,9 +17,16 @@ fn run(init: std.process.Init) !void {
     const allocator = init.arena.allocator();
     const args = try init.minimal.args.toSlice(allocator);
     var realtime = false;
-    for (args[1..]) |arg| {
+    var visualizer_host: ?[]const u8 = null;
+    var index: usize = 1;
+    while (index < args.len) : (index += 1) {
+        const arg = args[index];
         if (std.mem.eql(u8, arg, "--realtime")) {
             realtime = true;
+        } else if (std.mem.eql(u8, arg, "--visualizer")) {
+            index += 1;
+            if (index >= args.len) return error.MissingVisualizerHost;
+            visualizer_host = args[index];
         } else {
             std.log.err("unknown argument: {s}", .{arg});
             return error.UnknownArgument;
@@ -33,6 +40,7 @@ fn run(init: std.process.Init) !void {
         .sim_robot = "hydrus",
         .sim_scene = "robosub_course",
         .sim_realtime = realtime,
+        .visualizer_host = visualizer_host,
     }, allocator, init.io);
     defer runtime.deinit(state);
 

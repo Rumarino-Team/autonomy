@@ -27,33 +27,26 @@ pub fn CalculateClassicalSLAM(state: *State) void {
     _ = state;
 }
 
-/// Simulation stands in for perception: copies the simulator's ground truth
+/// Simulation stands in for perception: copies the simulated sensor sample's ground truth
 /// (robot pose, rates, depth and camera detections) into the perception context.
 /// Detections are kept by id, so `persistent_yolo_objects_array` only grows.
 pub fn SimulatedGroundTruth(state: *State) void {
     const world = &state.simulator;
-    const obs = world.observation;
+    const sim = &state.sensor.platform_data.Simulation;
+    const truth = &sim.ground_truth;
     const perception = &state.perception;
     perception.delta_time = SimulationWorld.tickDuration(world);
-    perception.position_ok = .{ obs.position_axes & 1 != 0, obs.position_axes & 2 != 0, obs.position_axes & 4 != 0 };
-    perception.attitude_ok = .{ obs.attitude_axes & 1 != 0, obs.attitude_axes & 2 != 0, obs.attitude_axes & 4 != 0 };
-    perception.estimated_position = obs.body.pos;
-    perception.estimated_attitude = obs.body.quat;
+    perception.position_ok = truth.position_ok;
+    perception.attitude_ok = truth.attitude_ok;
+    perception.estimated_position = truth.camera_pose.pos;
+    perception.estimated_attitude = truth.camera_pose.quat;
     perception.estimated_velocity = SimulationWorld.fromAbi3(world.states[0].linear_vel);
-    perception.estimated_angular_velocity = obs.gyro;
-    perception.estimated_acceleration = obs.accel;
-    perception.estimated_depth = obs.depth;
-    perception.image_width = obs.image_width;
-    perception.image_height = obs.image_height;
-    for (obs.objects) |detection| {
-        if (detection.cls > 255) continue;
-        const object: context.Object = .{
-            .bbox = .{ .pose = detection.pose, .size = detection.size },
-            .top_left = .{ .x = detection.x0, .y = detection.y0 },
-            .bottom_right = .{ .x = detection.x1, .y = detection.y1 },
-            .id = detection.id,
-            .cls = @intCast(detection.cls),
-        };
+    perception.estimated_angular_velocity = sim.gyro;
+    perception.estimated_acceleration = sim.accel;
+    perception.estimated_depth = sim.pressure_depth;
+    perception.image_width = sim.image_width;
+    perception.image_height = sim.image_height;
+    for (truth.objects[0..truth.objects_len]) |object| {
         const len: usize = perception.seen_objects_len;
         const slot = for (perception.persistent_yolo_objects_array[0..len]) |*known| {
             if (known.id == object.id) break known;

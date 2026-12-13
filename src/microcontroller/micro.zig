@@ -1,27 +1,125 @@
 const builtin = @import("builtin");
 const std = @import("std");
-const State = @import("../Context.zig").State;
+const context = @import("../Context.zig");
+const State = context.State;
+const protocol = @import("protocol.zig");
 
 const no_wait: std.Io.Timeout = .{ .duration = .{ .clock = .awake, .raw = .zero } };
 
+pub const FirmwareError = protocol.ErrorCode;
+pub const max_reply_size = protocol.max_reply_size;
 
-const ThrusterCommand  =  struct{
-    thruster_command: u16,
+/// Host side of `protocol.ThrusterCommand`: built from the controller output.
+/// The firmware neutralizes every thruster if no valid command arrives for `protocol.command_timeout_ms`.
+pub const ThrusterCommand = struct {
+    pub const size = protocol.ThrusterCommand.size;
 
-    fn encode(state: *State) void{
-        _ = state;
+    bytes: [size]u8,
+
+    pub fn encode(state: *const State) ThrusterCommand {
         //  Take the data from the state
         // and convert borrow the data  so that it can be trasnfered through serial
-
+        return fromThrusters(state.control.thrusters[0..protocol.thruster_count]);
     }
 
-    
+    /// Non-finite values become 0 and the rest are clamped to [-1, 1], so the firmware
+    /// never rejects the packet and neutralizes the thrusters because of one bad value.
+    pub fn fromThrusters(thrusters: *const [protocol.thruster_count]f64) ThrusterCommand {
+        var packet: protocol.ThrusterCommand = undefined;
+        for (thrusters, &packet.thrust) |value, *thrust| {
+            thrust.* = if (std.math.isFinite(value)) @floatCast(std.math.clamp(value, protocol.command_min, protocol.command_max)) else 0;
+        }
+        var command: ThrusterCommand = undefined;
+        packet.encode(&command.bytes);
+        return command;
+    }
 };
 
+/// Opens the serial link when `config.serial_device` is set.
+/// Only Proteus has thruster firmware (src/arduino/sketches/Proteus).
+pub fn init(state: *State, io: std.Io) !void {
+    const mc = &state.micro;
+    mc.io = io;
+    const path = state.config.serial_device orelse return;
+    if (state.config.robot != .proteus) return error.NoFirmwareForRobot;
+    mc.serial = try serialOpen(io, path, state.config.serial_baud, &mc.tx_buffer, mc.reply[0..0]);
+}
+
+/// Commands neutral thrust before closing, so the robot does not wait for the firmware's timeout.
+pub fn deinit(state: *State) void {
+    const mc = &state.micro;
+    const serial = if (mc.serial) |*open| open else return;
+    if (!serial.busy() and !serial.tx_failed) {
+        const neutral = ThrusterCommand.fromThrusters(&@splat(0));
+        writeAllBlocking(serial.file, &neutral.bytes) catch {};
+    }
+    serial.close(mc.io);
+    mc.serial = null;
+}
+
+/// Sends this tick's thruster command and reads any firmware replies.
+/// If the previous command is still being written, this tick's command is skipped.
+fn sendThrusters(state: *State) !void {
+    const mc = &state.micro;
+    const serial = if (mc.serial) |*open| open else return;
+    try serial.progress(mc.io);
+    if (serial.busy()) {
+        mc.skipped_commands += 1;
+    } else {
+        try serial.sendRaw(mc.io, &ThrusterCommand.encode(state).bytes);
+        mc.sent_commands += 1;
+    }
+    try readReplies(mc, serial);
+}
+
+fn readReplies(mc: *context.MicroControllerContext, serial: *SerialDriver) !void {
+    var buf: [64]u8 = undefined;
+    while (true) {
+        const n = try serial.read(mc.io, &buf);
+        if (n == 0) return;
+        for (buf[0..n]) |byte| consumeReplyByte(mc, byte);
+    }
+}
+
+/// Same sync-byte state machine as the firmware's consumeSerialByte.
+fn consumeReplyByte(mc: *context.MicroControllerContext, byte: u8) void {
+    switch (mc.reply_len) {
+        0 => if (byte != protocol.sync_byte_0) return,
+        1 => if (byte != protocol.sync_byte_1) {
+            if (byte != protocol.sync_byte_0) mc.reply_len = 0;
+            return;
+        },
+        2 => if (protocol.replySize(byte) == null) {
+            mc.bad_replies += 1;
+            mc.reply_len = 0;
+            return;
+        },
+        else => {},
+    }
+    mc.reply[mc.reply_len] = byte;
+    mc.reply_len += 1;
+    if (mc.reply_len < protocol.header_size) return;
+    const size = protocol.replySize(mc.reply[2]).?;
+    if (mc.reply_len < size) return;
+    mc.reply_len = 0;
+
+    switch (protocol.decodeReply(mc.reply[0..size]) orelse {
+        mc.bad_replies += 1;
+        return;
+    }) {
+        .ready => mc.ready = true,
+        .err => |reply| {
+            mc.last_error = reply.code;
+            mc.last_error_detail = reply.detail;
+            std.log.warn("thruster firmware error {d} (detail {d})", .{ @intFromEnum(reply.code), reply.detail });
+        },
+    }
+}
 
 pub fn MicroController(state: *State) !void {
     switch (state.config.current_platform) {
-        .Linux => {},
+        .Linux => try sendThrusters(state),
+        // SimulationWorldTick reads state.control.thrusters directly.
         .Simulation => {},
     }
 }
@@ -68,6 +166,19 @@ pub const SerialDriver = struct {
         if (self.tx_failed) return error.StreamDesynchronized;
         if (self.busy()) return error.WouldBlock;
         self.tx_len = (try self.encodeFrame(payload)).len;
+        self.tx_pos = 0;
+        try self.progress(io);
+    }
+
+    /// Like `send`, but for bytes that carry their own framing (such as `ThrusterCommand`):
+    /// no length prefix is added.
+    pub fn sendRaw(self: *SerialDriver, io: std.Io, bytes: []const u8) !void {
+        if (self.tx_failed) return error.StreamDesynchronized;
+        if (self.busy()) return error.WouldBlock;
+        if (bytes.len == 0) return;
+        if (self.tx_buffer.len < bytes.len) return error.BufferTooSmall;
+        @memcpy(self.tx_buffer[0..bytes.len], bytes);
+        self.tx_len = bytes.len;
         self.tx_pos = 0;
         try self.progress(io);
     }
