@@ -1,6 +1,6 @@
 const std = @import("std");
 const math = @import("math.zig");
-const bc = @import("BodyControl.zig");
+const bc = @import("math.zig");
 const Auv = @import("Auv.zig");
 const runtime = @import("runtime.zig");
 const C = @import("Context.zig");

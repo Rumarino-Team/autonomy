@@ -140,7 +140,21 @@ pub const SensorContext = struct {
     // 
 
 
-    platform_data: PlatformData
+    platform_data: PlatformData,
+    /// Latest RGB view; on Linux this may alias a mapped V4L2 buffer (see V4l2Data.held_index).
+    rgb: ImageFrame = .{
+        .data = &.{},
+        .width = 0,
+        .height = 0,
+        .stride = 0,
+        .format = .yuyv,
+        .timestamp_ns = 0,
+        .sequence = 0,
+    },
+};
+
+pub const VisualizerContext = struct {
+    enabled: bool = false,
 };
 
 
@@ -321,7 +335,9 @@ pub const MissionContext = struct {
 };
 
 const abi =  @import("simulator/Abi.zig");
-const Scene = @import("simulator/Scene.zig");
+const SimSession = @import("simulator/Session.zig");
+const SimScene = @import("simulator/Scene.zig");
+const SimSensors = @import("simulator/sensors.zig");
 const MujocoBackend =  @import("simulator/mujoco.zig");
 const runtime =  abi.runtime;
 const compile =  abi.compile;
@@ -329,7 +345,7 @@ const compile =  abi.compile;
 const mj = @import("mujoco_c");
 
 pub const MujocoBackendData  =  struct {
-    source: *const Scene,
+    source: *const SimulationWorldContext,
     allocator: std.mem.Allocator,
     model: ?*mj.mjModel = null,
     data: ?*mj.mjData = null,
@@ -343,25 +359,25 @@ pub const Force = enum { gravity, hydrodynamics, thrusters };
 
 
 
-pub const SimulationWorldContext  = struct  {
+/// In-process simulation session: scene ownership, physics, and mission frames.
+/// Behavior lives in simulator/Session.zig and simulator/Scene.zig; this struct is the shared data.
+pub const SimulationWorldContext = struct {
+    io: std.Io,
     robot_catalog: compile.RobotCatalog,
     scene_catalog: compile.SceneCatalog,
-
-
 
     // SETTINGS DATA
     dt_numerator: u32 = 1,
     dt_denominator: u32 = 360,
-    integrator: Integrator = .default,
+    integrator: runtime.Integrator = .default,
     hydro_period: u32 = 7,
-    gravity: Vec3 = .{ 0, 0, 9.81 },
-    current: Vec3 = @splat(0),
+    gravity: runtime.Vec3 = .{ 0, 0, 9.81 },
+    current: runtime.Vec3 = @splat(0),
     water_density: f64 = 1025,
-    bounds: Bounds = .{},
+    bounds: runtime.Bounds = .{},
 
     // OLD SCENES DATA
     allocator: std.mem.Allocator,
-    robot_catalog: *const compile.RobotCatalog,
     objects: []const compile.BodySlot,
     robot_spawn_pose: ?runtime.Pose = null,
     thruster_len: u8,
@@ -374,9 +390,53 @@ pub const SimulationWorldContext  = struct  {
     
     
     backend: MujocoBackend,
+    sensors: SimSensors,
     wrenches: []runtime.Wrench,
     fluid: []runtime.Wrench,
     previous_linear: []compile.Vec3f,
     previous_angular: []compile.Vec3f,
-    rotors: []runtime.RotorState,
+    scratch: []align(@alignOf(f64)) u8,
+    rotors: [runtime.thruster_count]runtime.RotorState = @splat(runtime.RotorState{ .omega = 0, .integral = 0, .torque = 0, .thrust = 0 }),
+    preset_robot: []const u8 = "",
+    preset_scene: []const u8 = "",
+    commands: runtime.ThrusterCommands = @splat(0),
+    tick: u64 = 0,
+    realtime: bool,
+    tam_len: usize,
+    failed: bool = false,
+    live: bool = false,
+    started: std.Io.Clock.Timestamp,
+
+    pub const init = SimSession.init;
+    pub const deinit = SimSession.deinit;
+    pub const setThrusters = SimSession.setThrusters;
+    pub const timestamp = SimSession.timestamp;
+    pub const reset = SimSession.reset;
+    pub const refreshSensors = SimSession.refreshSensors;
+    pub const observation = SimSession.observation;
+    pub const bodyStates = SimSession.bodyStates;
+    pub const advanceSimulation = SimSession.advanceSimulation;
+    pub const fillCameraSample = SimSession.fillCameraSample;
+
+    pub const robot = SimScene.robot;
+    pub const initialPose = SimScene.initialPose;
+    pub const centerOfMass = SimScene.centerOfMass;
+    pub const timestep = SimScene.timestep;
+};
+
+// Initial Configuration
+
+pub const Configuration = struct {
+    current_platform: PlatformType,
+    camera_device: []const u8 = "/dev/video0",
+};
+
+pub const State = struct {
+    simulator: SimulationWorldContext, //TODO: We need to specialize this in Comptime
+    visualizer: VisualizerContext, // TODO: We need to specialize this in Comptime
+    sensor: SensorContext,
+    control: ControlContext,
+    perception: PerceptionContext,
+    mission: MissionContext,
+    config: Configuration,
 };

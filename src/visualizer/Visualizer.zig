@@ -3,7 +3,7 @@ const rl = @import("raylib");
 const ui = @import("visualizer/ui.zig");
 const C = @import("Context.zig");
 const math = @import("math.zig");
-const bc = @import("BodyControl.zig");
+const bc = @import("math.zig");
 const Auv = @import("Auv.zig");
 const Self = @This();
 

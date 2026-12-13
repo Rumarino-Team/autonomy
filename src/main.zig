@@ -14,7 +14,7 @@ pub fn main(init: std.process.Init) !void {
 }
 
 fn run(init: std.process.Init) !void {
-    const SimSession = @import("simulator/Session.zig");
+    const SimSession = @import("simulator/Session.zig").Session;
     const allocator = init.arena.allocator();
     const args = try init.minimal.args.toSlice(allocator);
     var headless = false;
@@ -79,7 +79,7 @@ const Embedded = struct {
             .draw = .{ .cache = undefined, .bodies = &.{} },
         };
         errdefer embedded.viewer.deinit();
-        embedded.cache = try MeshCache.VisualizerMeshCache.init(allocator, &session.scene);
+        embedded.cache = try MeshCache.VisualizerMeshCache.init(allocator, session);
         return embedded;
     }
 
@@ -117,5 +117,4 @@ fn applyCommand(state: *runtime.State, command: @import("Visualizer.zig").Comman
 test {
     std.testing.refAllDecls(@import("runtime.zig"));
     std.testing.refAllDecls(@import("runtime_missions.zig"));
-    std.testing.refAllDecls(@import("BodyControl.zig"));
 }

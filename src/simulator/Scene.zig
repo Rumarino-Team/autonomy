@@ -1,32 +1,25 @@
-const Scene = @This();
 const std = @import("std");
 const abi = @import("Abi.zig");
 const runtime = abi.runtime;
 const compile = abi.compile;
 const sim = @import("support.zig");
+const World = @import("../Context.zig").SimulationWorldContext;
 
-allocator: std.mem.Allocator,
-settings: runtime.Settings,
-robot_catalog: *const compile.RobotCatalog,
-objects: []const compile.BodySlot,
-robot_spawn_pose: ?runtime.Pose = null,
-thruster_len: u8,
-sensor_len: u8,
-routing: runtime.Routing,
-forces: []const runtime.Force = &.{ .gravity, .hydrodynamics, .thrusters },
-
-pub fn robot(self: *const Scene) compile.BodySlot {
+pub fn robot(self: *const World) compile.BodySlot {
     return self.objects[0];
 }
 
+pub fn timestep(self: *const World) f64 {
+    return @as(f64, @floatFromInt(self.dt_numerator)) / @as(f64, @floatFromInt(self.dt_denominator));
+}
+
 pub fn init(
+    self: *World,
     allocator: std.mem.Allocator,
-    robot_catalog: *const compile.RobotCatalog,
     robot_slot: compile.BodySlot,
     start: ?runtime.Pose,
     additional: []const compile.BodySlot,
-    settings: runtime.Settings,
-) !Scene {
+) !void {
     if (additional.len >= 4096) return error.SceneCapacity;
     const entity = robot_slot.robot();
     const thruster_count: usize = @intCast(entity.thruster_children.count);
@@ -40,16 +33,6 @@ pub fn init(
     objects[0] = robot_slot;
     @memcpy(objects[1..], additional);
     if (thruster_count > std.math.maxInt(u8)) return error.SceneCapacity;
-    var scene: Scene = .{
-        .allocator = allocator,
-        .settings = settings,
-        .robot_catalog = robot_catalog,
-        .objects = objects,
-        .robot_spawn_pose = start,
-        .thruster_len = @intCast(thruster_count),
-        .sensor_len = @intCast(sensor_count),
-        .routing = .initFill(null),
-    };
     for (objects, 0..) |body, i| {
         const entity_len = if (body.robot_entities) |rows| rows.len else body.scene_entities.?.len;
         if (body.slot >= entity_len) return error.InvalidSlot;
@@ -71,28 +54,33 @@ pub fn init(
             if (same_table and body.slot == other.slot) return error.InvalidSlot;
         }
     }
-    buildSensorRouting(&scene);
-    return scene;
+    self.allocator = allocator;
+    self.objects = objects;
+    self.robot_spawn_pose = start;
+    self.thruster_len = @intCast(thruster_count);
+    self.sensor_len = @intCast(sensor_count);
+    self.routing = .initFill(null);
+    buildSensorRouting(self);
 }
 
-pub fn deinit(self: *Scene) void {
+pub fn deinit(self: *World) void {
     self.allocator.free(self.objects);
-    self.* = undefined;
+    self.objects = &.{};
 }
 
-pub fn initialPose(self: *const Scene, index: usize) runtime.Pose {
+pub fn initialPose(self: *const World, index: usize) runtime.Pose {
     if (index == 0) if (self.robot_spawn_pose) |pose| return pose;
     const row = self.objects[index].body();
     return .{ .pos = sim.fromAbi3(row.initial_pos), .quat = sim.fromAbi4(row.initial_quat) };
 }
 
-pub fn centerOfMass(self: *const Scene, index: usize) runtime.Pose {
+pub fn centerOfMass(self: *const World, index: usize) runtime.Pose {
     const row = self.objects[index].body();
     return .{ .pos = sim.fromAbi3(row.com_pos), .quat = sim.fromAbi4(row.com_quat) };
 }
 
-fn buildSensorRouting(self: *Scene) void {
-    const robot_slot = self.robot();
+fn buildSensorRouting(self: *World) void {
+    const robot_slot = robot(self);
     const robot_entity = robot_slot.robot();
     for (0..self.sensor_len) |index| {
         const sensor = compile.childAt(compile.Sensor, self.robot_catalog.column("sensors"), self.robot_catalog.column("link_head_references"), robot_entity.sensor_children, index);

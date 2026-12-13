@@ -4,13 +4,13 @@ const mj = @import("mujoco_c");
 const abi = @import("Abi.zig");
 const runtime = abi.runtime;
 const compile = abi.compile;
-const Scene = @import("Scene.zig");
+const World = @import("../Context.zig").SimulationWorldContext;
 const sim = @import("support.zig");
 const math = @import("../math.zig");
 
 pub const MujocoBackend = @This();
 
-source: *const Scene,
+source: *const World,
 allocator: std.mem.Allocator,
 model: ?*mj.mjModel = null,
 data: ?*mj.mjData = null,
@@ -140,7 +140,7 @@ pub fn step(self: *MujocoBackend, input: []const runtime.Wrench) !void {
     try self.refresh();
 }
 
-pub fn init(allocator: std.mem.Allocator, scene: *const Scene) !MujocoBackend {
+pub fn init(allocator: std.mem.Allocator, scene: *const World) !MujocoBackend {
     var self: MujocoBackend = .{ .source = scene, .allocator = allocator };
     errdefer self.deinit();
     self.body_ids = try allocator.alloc(c_int, scene.objects.len);
@@ -149,8 +149,8 @@ pub fn init(allocator: std.mem.Allocator, scene: *const Scene) !MujocoBackend {
     if (spec == null) return error.OutOfMemory;
     defer mj.mj_deleteSpec(spec);
     spec.*.compiler.degree = if (@TypeOf(spec.*.compiler.degree) == bool) false else 0;
-    spec.*.option.timestep = scene.settings.timestep();
-    xyz(&spec.*.option.gravity, scene.settings.gravity);
+    spec.*.option.timestep = scene.timestep();
+    xyz(&spec.*.option.gravity, scene.gravity);
     spec.*.option.integrator = mj.mjINT_IMPLICITFAST;
     spec.*.option.enableflags &= ~@as(c_int, mj.mjENBL_SLEEP);
     const root = mj.mjs_findBody(spec, "world");
@@ -244,7 +244,7 @@ pub fn init(allocator: std.mem.Allocator, scene: *const Scene) !MujocoBackend {
             if (geom_id < 0) return error.MuJoCoGeomMissing;
         }
     }
-    m.opt.integrator = switch (scene.settings.integrator) {
+    m.opt.integrator = switch (scene.integrator) {
         .euler => mj.mjINT_EULER,
         .implicit => mj.mjINT_IMPLICIT,
         .rk4 => mj.mjINT_RK4,

@@ -1,8 +1,7 @@
 const std = @import("std");
 const sim = @import("support.zig");
 const math = @import("../math.zig");
-const Scene = @import("Scene.zig");
-const Session = @import("Session.zig");
+const World = @import("../Context.zig").SimulationWorldContext;
 const abi = @import("Abi.zig");
 const runtime = abi.runtime;
 const compile = abi.compile;
@@ -116,7 +115,7 @@ fn project(camera: runtime.Camera, corners: [8]runtime.Vec3, out: *runtime.Detec
 }
 
 fn cameraSample(
-    scene: *const Scene,
+    scene: *const World,
     sensor: *const compile.Sensor,
     camera: runtime.Camera,
     bodies: []const runtime.BodyState,
@@ -163,7 +162,7 @@ samples: []runtime.SensorSample,
 detections: []runtime.Detection,
 observation: runtime.Observation = .{},
 
-pub fn init(allocator: std.mem.Allocator, scene: *const Scene) !State {
+pub fn init(allocator: std.mem.Allocator, scene: *const World) !State {
     const samples = try allocator.alloc(runtime.SensorSample, scene.sensor_len);
     errdefer allocator.free(samples);
     @memset(samples, .{});
@@ -179,7 +178,7 @@ pub fn deinit(self: *State, allocator: std.mem.Allocator) void {
     self.* = undefined;
 }
 
-fn assemble(self: *State, scene: *const Scene) void {
+fn assemble(self: *State, scene: *const World) void {
     var out: runtime.Observation = .{};
     const robot = scene.robot();
     const robot_entity = robot.robot();
@@ -234,14 +233,14 @@ fn assemble(self: *State, scene: *const Scene) void {
     self.observation = out;
 }
 
-pub fn sample(session: *Session) void {
+pub fn sample(session: *World) void {
     const self = &session.sensors;
-    const scene = &session.scene;
+    const scene = session;
     const bodies = session.backend.states;
     const previous_linear = session.previous_linear;
     const previous_angular = session.previous_angular;
     const tick = session.tick;
-    const dt = scene.settings.timestep();
+    const dt = scene.timestep();
     const robot = scene.robot();
     const robot_entity = robot.robot();
     for (0..scene.sensor_len) |index| {
@@ -268,7 +267,7 @@ pub fn sample(session: *Session) void {
                 break :blk .{ .imu = .{
                     .orientation = mount.quat,
                     .gyro = math.quaternionRotate(math.quaternionConjugate(mount.quat), sim.fromAbi3(body.angular_vel)),
-                    .accel = math.quaternionRotate(math.quaternionConjugate(mount.quat), acceleration - scene.settings.gravity),
+                    .accel = math.quaternionRotate(math.quaternionConjugate(mount.quat), acceleration - scene.gravity),
                 } };
             },
             .pressure => .{ .pressure = mount.pos[2] },

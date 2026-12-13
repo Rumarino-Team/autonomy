@@ -28,7 +28,7 @@ pub fn build(b: *std.Build) !void {
     if (zed_camera) {
         exe.root_module.link_libc = true;
         const v4l2_c = b.addTranslateC(.{
-            .root_source_file = b.path("src/camera/v4l2.h"),
+            .root_source_file = b.path("src/sensors/v4l2.h"),
             .target = target,
             .optimize = optimize,
             .link_libc = true,
@@ -163,6 +163,39 @@ pub fn build(b: *std.Build) !void {
     firmware_tests.root_module.addCSourceFile(.{ .file = b.path("tests/firmware_test.cpp"), .flags = &.{ "-std=c++17", "-Wall", "-Wextra", "-Werror" } });
     const run_firmware_tests = b.addRunArtifact(firmware_tests);
     test_step.dependOn(&run_firmware_tests.step);
+
+    const runtimev2_module = b.createModule(.{
+        .root_source_file = b.path("src/runtimev2.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    runtimev2_module.addOptions("build_options", build_options);
+    runtimev2_module.addIncludePath(b.path("include"));
+    if (exe.root_module.import_table.get("v4l2_c")) |v4l2_module| runtimev2_module.addImport("v4l2_c", v4l2_module);
+    if (simulator) {
+        if (exe.root_module.import_table.get("mujoco_c")) |mujoco_module| {
+            runtimev2_module.addImport("mujoco_c", mujoco_module);
+            for (exe.root_module.link_objects.items) |object| {
+                if (object == .static_path) try runtimev2_module.link_objects.append(b.allocator, object);
+            }
+            for (exe.root_module.rpaths.items) |path| try runtimev2_module.rpaths.append(b.allocator, path);
+        }
+    }
+    const runtimev2_test_mod = b.createModule(.{
+        .root_source_file = b.path("tests/runtimev2_test.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    runtimev2_test_mod.addImport("runtimev2", runtimev2_module);
+    runtimev2_test_mod.addImport("build_options", runtimev2_module.import_table.get("build_options").?);
+    const runtimev2_tests = b.addTest(.{ .root_module = runtimev2_test_mod });
+    if (mujoco_build_step) |step| runtimev2_tests.step.dependOn(step);
+    const run_runtimev2_tests = b.addRunArtifact(runtimev2_tests);
+    test_step.dependOn(&run_runtimev2_tests.step);
+    const runtimev2_test_step = b.step("runtimev2-test", "Compile and run runtime v2 module smoke test");
+    runtimev2_test_step.dependOn(&run_runtimev2_tests.step);
 
     if (viewer_gstreamer) {
         const rtp_test_mod = b.createModule(.{

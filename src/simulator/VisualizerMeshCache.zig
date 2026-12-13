@@ -1,7 +1,7 @@
 //! Raylib mesh cache and draw path for the embedded simulator visualizer.
 const std = @import("std");
 const rl = @import("raylib");
-const Scene = @import("Scene.zig");
+const World = @import("../Context.zig").SimulationWorldContext;
 const abi = @import("Abi.zig");
 const runtime = abi.runtime;
 const compile = abi.compile;
@@ -14,7 +14,7 @@ pub const VisualizerMeshCache = struct {
     allocator: std.mem.Allocator,
     entries: []Entry,
 
-    pub fn init(allocator: std.mem.Allocator, scene: *const Scene) !VisualizerMeshCache {
+    pub fn init(allocator: std.mem.Allocator, scene: *const World) !VisualizerMeshCache {
         var list: std.ArrayList(Entry) = .empty;
         errdefer deinitEntries(allocator, list.items);
 
