@@ -17,11 +17,16 @@ fn run(init: std.process.Init) !void {
     const allocator = init.arena.allocator();
     const args = try init.minimal.args.toSlice(allocator);
     var realtime = false;
+    var gui = false;
     var visualizer_host: ?[]const u8 = null;
     var index: usize = 1;
     while (index < args.len) : (index += 1) {
         const arg = args[index];
         if (std.mem.eql(u8, arg, "--realtime")) {
+            realtime = true;
+        } else if (std.mem.eql(u8, arg, "--gui")) {
+            // A watchable window needs the simulation paced to wall-clock time.
+            gui = true;
             realtime = true;
         } else if (std.mem.eql(u8, arg, "--visualizer")) {
             index += 1;
@@ -41,11 +46,15 @@ fn run(init: std.process.Init) !void {
         .sim_scene = "robosub_course",
         .sim_realtime = realtime,
         .visualizer_host = visualizer_host,
+        .visualizer = gui,
     }, allocator, init.io);
     defer runtime.deinit(state);
 
     std.log.info("runtime robosub: hydrus in robosub_course", .{});
-    try missions.robosubMission(state);
+    missions.robosubMission(state) catch |err| switch (err) {
+        error.VisualizerClosed => std.log.info("visualizer closed", .{}),
+        else => return err,
+    };
 }
 
 test {

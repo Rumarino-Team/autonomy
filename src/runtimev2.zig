@@ -30,9 +30,11 @@ pub fn init(state: *State, config: Configuration, allocator: std.mem.Allocator, 
     try sensors.init(state);
     try networking.init(state, io);
     try micro.init(state, io);
+    try visualizer.init(state, allocator);
 }
 
 pub fn deinit(state: *State) void {
+    visualizer.deinit(state);
     micro.deinit(state);
     networking.deinit(state);
     sensors.deinit(state);

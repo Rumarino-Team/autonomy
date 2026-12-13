@@ -176,6 +176,8 @@ pub const SensorContext = struct {
 
 pub const VisualizerContext = struct {
     enabled: bool = false,
+    /// The visualizer's window state; opaque so raylib types stay out of Context.
+    gui: ?*anyopaque = null,
 };
 
 /// Serial link with the thruster microcontroller. `serial` is null when no device is configured.
@@ -467,6 +469,8 @@ pub const Configuration = struct {
     sim_realtime: bool = false,
     /// IP literal of the visualizer; null leaves networking off.
     visualizer_host: ?[]const u8 = null,
+    /// Opens the embedded visualizer window (needs -Dsimulator).
+    visualizer: bool = false,
     /// Thruster microcontroller tty (for example /dev/ttyACM0); null leaves the serial link off.
     serial_device: ?[:0]const u8 = null,
     serial_baud: u32 = protocol.serial_baud,
