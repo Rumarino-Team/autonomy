@@ -2,6 +2,7 @@ const builtin = @import("builtin");
 const std = @import("std");
 const context = @import("../Context.zig");
 const State = context.State;
+const Configuration = context.Configuration;
 const protocol = @import("protocol.zig");
 
 const no_wait: std.Io.Timeout = .{ .duration = .{ .clock = .awake, .raw = .zero } };
@@ -40,9 +41,9 @@ pub const ThrusterCommand = struct {
 pub fn init(state: *State, io: std.Io) !void {
     const mc = &state.micro;
     mc.io = io;
-    const path = state.config.serial_device orelse return;
-    if (state.config.robot != .proteus) return error.NoFirmwareForRobot;
-    mc.serial = try serialOpen(io, path, state.config.serial_baud, &mc.tx_buffer, mc.reply[0..0]);
+    const path = Configuration.serial_device orelse return;
+    if (Configuration.robot != .proteus) return error.NoFirmwareForRobot;
+    mc.serial = try serialOpen(io, path, Configuration.serial_baud, &mc.tx_buffer, mc.reply[0..0]);
 }
 
 /// Commands neutral thrust before closing, so the robot does not wait for the firmware's timeout.
@@ -117,7 +118,7 @@ fn consumeReplyByte(mc: *context.MicroControllerContext, byte: u8) void {
 }
 
 pub fn MicroController(state: *State) !void {
-    switch (state.config.current_platform) {
+    switch (Configuration.platform) {
         .Linux => try sendThrusters(state),
         // SimulationWorldTick reads state.control.thrusters directly.
         .Simulation => {},

@@ -2,6 +2,7 @@ const math = @import("math.zig");
 const std = @import("std");
 const micro = @import("microcontroller/micro.zig");
 const protocol = @import("microcontroller/protocol.zig");
+const build = @import("build_options");
 
 pub const Vector3 = math.Vector3f; // Position and rotation
 pub const Vector2 = math.Vector2f; // 2d image points
@@ -460,21 +461,27 @@ pub const SimulationWorldContext = struct {
 
 pub const RobotId = enum { hydrus, proteus };
 
+/// Compile-time policy from `build_options`; never stored on `State`.
 pub const Configuration = struct {
-    current_platform: PlatformType,
-    robot: RobotId = .hydrus,
-    camera_device: []const u8 = "/dev/video0",
-    sim_robot: []const u8 = "hydrus",
-    sim_scene: []const u8 = "robosub_course",
-    sim_realtime: bool = false,
+    pub const platform: PlatformType = if (build.simulator) .Simulation else .Linux;
+    pub const robot: RobotId = .hydrus;
+    pub const camera_device: [:0]const u8 = "/dev/video0";
+    pub const sim_robot: [:0]const u8 = "hydrus";
+    pub const sim_scene: [:0]const u8 = "robosub_course";
+    pub const sim_realtime: bool = build.sim_realtime;
     /// IP literal of the visualizer; null leaves networking off.
-    visualizer_host: ?[]const u8 = null,
-    /// Opens the embedded visualizer window (needs -Dsimulator).
-    visualizer: bool = false,
+    pub const visualizer_host: ?[]const u8 = build.visualizer_host;
+    /// Opens the embedded visualizer window (needs `-Dsimulator`).
+    pub const visualizer: bool = build.gui;
     /// Thruster microcontroller tty (for example /dev/ttyACM0); null leaves the serial link off.
-    serial_device: ?[:0]const u8 = null,
-    serial_baud: u32 = protocol.serial_baud,
+    pub const serial_device: ?[:0]const u8 = null;
+    pub const serial_baud: u32 = protocol.serial_baud;
 };
+
+comptime {
+    if (Configuration.visualizer and !build.simulator)
+        @compileError("embedded visualizer requires -Dsimulator");
+}
 
 pub const State = struct {
     simulator: SimulationWorldContext, //TODO: We need to specialize this in Comptime
@@ -485,13 +492,11 @@ pub const State = struct {
     control: ControlContext,
     perception: PerceptionContext,
     mission: MissionContext,
-    config: Configuration,
 };
 
-/// Resets every context and loads the tuning of `config.robot`.
+/// Resets every context and loads the tuning of `Configuration.robot`.
 /// The robot tables are checked at compile time by `assertRobot`.
-pub fn initState(state: *State, config: Configuration) void {
-    state.config = config;
+pub fn initState(state: *State) void {
     state.visualizer = .{};
     // The socket is opened by networking.init.
     state.networking = .{};
@@ -522,7 +527,7 @@ pub fn initState(state: *State, config: Configuration) void {
     control.target_ibvs_camera_vector = .{ .cx = 0, .cy = 0, .height = 0.9 };
     control.velocity_pid = default_velocity_pid;
 
-    switch (config.robot) {
+    switch (Configuration.robot) {
         .hydrus => {
             const hydrus_tam = [_]Vector6{
                 .{ -2.4142, 1.0, 0.0, 0.0, 0.0, 1.0 },

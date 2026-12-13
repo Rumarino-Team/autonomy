@@ -59,7 +59,7 @@ pub fn SimulatedGroundTruth(state: *State) void {
 }
 
 pub fn Perception(state: *State) !void {
-    switch (state.config.current_platform) {
+    switch (context.Configuration.platform) {
         .Linux => {
             CalculateDepth(state);
             CalculateVIO(state);

@@ -9,6 +9,7 @@ const math = @import("../math.zig");
 const abi = @import("../simulator/Abi.zig");
 const sim = @import("../simulator/SimulationWorld.zig");
 const State = C.State;
+const Configuration = C.Configuration;
 const World = C.SimulationWorldContext;
 const runtime = abi.runtime;
 const compile = abi.compile;
@@ -27,7 +28,7 @@ const tune_period: f64 = 0.1;
 /// Opens the window and builds the scene meshes when `config.visualizer` is set.
 pub fn init(state: *State, allocator: std.mem.Allocator) !void {
     state.visualizer = .{};
-    if (!state.config.visualizer) return;
+    if (!Configuration.visualizer) return;
     if (!simulator_enabled) return error.VisualizerNotBuilt;
     const gui = try allocator.create(Gui);
     errdefer allocator.destroy(gui);

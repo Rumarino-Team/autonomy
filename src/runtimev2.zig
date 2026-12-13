@@ -23,10 +23,9 @@ pub const MicroController = micro.MicroController;
 pub const Networking = networking.Networking;
 pub const Visualize = visualizer.Visualize;
 
-pub fn init(state: *State, config: Configuration, allocator: std.mem.Allocator, io: std.Io) !void {
-    // TODO: INIT the State Structs Specially Configuration should happen here
-    context.initState(state, config);
-    if (state.config.current_platform == .Simulation) try sim_world.SimulationWorldInit(state, allocator, io);
+pub fn init(state: *State, allocator: std.mem.Allocator, io: std.Io) !void {
+    context.initState(state);
+    if (Configuration.platform == .Simulation) try sim_world.SimulationWorldInit(state, allocator, io);
     try sensors.init(state);
     try networking.init(state, io);
     try micro.init(state, io);
@@ -38,7 +37,7 @@ pub fn deinit(state: *State) void {
     micro.deinit(state);
     networking.deinit(state);
     sensors.deinit(state);
-    if (state.config.current_platform == .Simulation) sim_world.SimulationWorldDeinit(state);
+    if (Configuration.platform == .Simulation) sim_world.SimulationWorldDeinit(state);
 }
 
 pub fn tick(state: *State) !void {

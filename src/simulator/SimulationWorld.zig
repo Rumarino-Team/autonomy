@@ -11,6 +11,7 @@ const compile = abi.compile;
 const Io = std.Io;
 
 const State = context.State;
+const Configuration = context.Configuration;
 const World = context.SimulationWorldContext;
 
 const catalog_version: u8 = 1;
@@ -20,8 +21,8 @@ const frame_ticks = 8;
 
 pub fn SimulationWorldInit(state: *State, allocator: std.mem.Allocator, io: std.Io) !void {
     const world = &state.simulator;
-    const robot_name = state.config.sim_robot;
-    const scene_name = state.config.sim_scene;
+    const robot_name = Configuration.sim_robot;
+    const scene_name = Configuration.sim_scene;
     world.* = .{
         .io = io,
         .robot_catalog = .{},
@@ -36,7 +37,7 @@ pub fn SimulationWorldInit(state: *State, allocator: std.mem.Allocator, io: std.
         .previous_linear = undefined,
         .previous_angular = undefined,
         .scratch = undefined,
-        .realtime = state.config.sim_realtime,
+        .realtime = Configuration.sim_realtime,
         .tam_len = 0,
         .started = undefined,
     };
@@ -242,7 +243,7 @@ pub fn SimulationWorldTick(state: *State) !void {
     //         return error.SimulationFailed;
     //     };
 
-    if (state.config.current_platform != .Simulation) return;
+    if (Configuration.platform != .Simulation) return;
     const world = &state.simulator;
     if (!world.live) return error.SimulationNotInitialized;
 

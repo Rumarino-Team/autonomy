@@ -270,7 +270,7 @@ const max_packets_per_poll = 32;
 pub fn init(state: *State, io: std.Io) !void {
     const net = &state.networking;
     net.io = io;
-    const host = state.config.visualizer_host orelse return;
+    const host = context.Configuration.visualizer_host orelse return;
     const peer = try udpOpenPeer(io, host, robot_port, visualizer_port);
     net.socket = peer.socket;
     net.visualizer = peer.destination;
@@ -340,7 +340,7 @@ fn SimulatedSendData(state: *State) void {
 }
 
 pub fn Networking(state: *State) !void {
-    switch (state.config.current_platform) {
+    switch (context.Configuration.platform) {
         .Linux => {
             PollData(state); // TODO: implement Networking IO system calls
             SendData(state);

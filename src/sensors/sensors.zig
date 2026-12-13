@@ -379,8 +379,8 @@ fn openV4l2(sensor: *context.SensorContext, device_path: []const u8) !void {
 }
 
 pub fn init(state: *State) !void {
-    switch (state.config.current_platform) {
-        .Linux => try openV4l2(&state.sensor, state.config.camera_device),
+    switch (context.Configuration.platform) {
+        .Linux => try openV4l2(&state.sensor, context.Configuration.camera_device),
         .Simulation => state.sensor.platform_data = .{ .Simulation = .{} },
     }
 }

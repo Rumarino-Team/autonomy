@@ -19,11 +19,17 @@ pub fn build(b: *std.Build) !void {
     const peers = b.option(bool, "peers", "Compile UDP peer endpoints") orelse false;
     const zed_camera = b.option(bool, "zed-camera", "Enable ZED V4L2 capture backend (no ZED SDK)") orelse false;
     const nn = b.option(bool, "nn", "Link tinygrad-exported detection and stereo C networks") orelse false;
+    const sim_realtime = b.option(bool, "sim-realtime", "Pace simulation to wall-clock time") orelse false;
+    const gui = b.option(bool, "gui", "Open the embedded visualizer window (-Dsimulator)") orelse false;
+    const visualizer_host = b.option([]const u8, "visualizer-host", "IP of the remote visualizer UDP peer") orelse null;
     const build_options = b.addOptions();
     build_options.addOption(bool, "simulator", simulator);
     build_options.addOption(bool, "peers", peers);
     build_options.addOption(bool, "zed_camera", zed_camera);
     build_options.addOption(bool, "nn", nn);
+    build_options.addOption(bool, "sim_realtime", sim_realtime or gui);
+    build_options.addOption(bool, "gui", gui);
+    build_options.addOption(?[]const u8, "visualizer_host", visualizer_host);
     exe.root_module.addOptions("build_options", build_options);
     if (zed_camera) {
         exe.root_module.link_libc = true;
