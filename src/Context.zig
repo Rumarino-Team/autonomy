@@ -335,32 +335,17 @@ pub const MissionContext = struct {
 };
 
 const abi =  @import("simulator/Abi.zig");
-const SimSession = @import("simulator/Session.zig");
-const SimScene = @import("simulator/Scene.zig");
-const SimSensors = @import("simulator/sensors.zig");
-const MujocoBackend =  @import("simulator/mujoco.zig");
 const runtime =  abi.runtime;
 const compile =  abi.compile;
 
 const mj = @import("mujoco_c");
-
-pub const MujocoBackendData  =  struct {
-    source: *const SimulationWorldContext,
-    allocator: std.mem.Allocator,
-    model: ?*mj.mjModel = null,
-    data: ?*mj.mjData = null,
-    body_ids: []c_int = &.{},
-    states: []runtime.BodyState = &.{},
-    contacts: std.ArrayList(runtime.Contact) = .empty,
-
-};
 
 pub const Force = enum { gravity, hydrodynamics, thrusters };
 
 
 
 /// In-process simulation session: scene ownership, physics, and mission frames.
-/// Behavior lives in simulator/Session.zig and simulator/Scene.zig; this struct is the shared data.
+/// Behavior lives in simulator/SimulationWorld.zig; this struct is the shared data.
 pub const SimulationWorldContext = struct {
     io: std.Io,
     robot_catalog: compile.RobotCatalog,
@@ -389,8 +374,19 @@ pub const SimulationWorldContext = struct {
     
     
     
-    backend: MujocoBackend,
-    sensors: SimSensors,
+    // MUJOCO BACKEND DATA: engine handles; `states` and `contacts` are refreshed after every step.
+    model: ?*mj.mjModel = null,
+    data: ?*mj.mjData = null,
+    body_ids: []c_int = &.{},
+    states: []runtime.BodyState = &.{},
+    contacts: std.ArrayList(runtime.Contact) = .empty,
+
+    // SIMULATED SENSOR DATA
+    samples: []runtime.SensorSample = &.{},
+    detections: []runtime.Detection = &.{},
+    /// The detection slice is valid until the next step, reset, or deinit.
+    observation: runtime.Observation = .{},
+
     wrenches: []runtime.Wrench,
     fluid: []runtime.Wrench,
     previous_linear: []compile.Vec3f,
@@ -406,22 +402,6 @@ pub const SimulationWorldContext = struct {
     failed: bool = false,
     live: bool = false,
     started: std.Io.Clock.Timestamp,
-
-    pub const init = SimSession.init;
-    pub const deinit = SimSession.deinit;
-    pub const setThrusters = SimSession.setThrusters;
-    pub const timestamp = SimSession.timestamp;
-    pub const reset = SimSession.reset;
-    pub const refreshSensors = SimSession.refreshSensors;
-    pub const observation = SimSession.observation;
-    pub const bodyStates = SimSession.bodyStates;
-    pub const advanceSimulation = SimSession.advanceSimulation;
-    pub const fillCameraSample = SimSession.fillCameraSample;
-
-    pub const robot = SimScene.robot;
-    pub const initialPose = SimScene.initialPose;
-    pub const centerOfMass = SimScene.centerOfMass;
-    pub const timestep = SimScene.timestep;
 };
 
 // Initial Configuration
@@ -429,6 +409,9 @@ pub const SimulationWorldContext = struct {
 pub const Configuration = struct {
     current_platform: PlatformType,
     camera_device: []const u8 = "/dev/video0",
+    sim_robot: []const u8 = "hydrus",
+    sim_scene: []const u8 = "robosub_course",
+    sim_realtime: bool = false,
 };
 
 pub const State = struct {

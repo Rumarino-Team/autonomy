@@ -1,5 +1,6 @@
+const std = @import("std");
 const context = @import("Context.zig");
-const sim_world = @import("simulator/world_tick.zig");
+const sim_world = @import("simulator/SimulationWorld.zig");
 const sensors = @import("sensors/sensors.zig");
 const perception = @import("perception/perception.zig");
 const planning = @import("planning/planning.zig");
@@ -22,13 +23,15 @@ pub const MicroController = micro.MicroController;
 pub const Networking = networking.Networking;
 pub const Visualize = visualizer.Visualize;
 
-pub fn init(state: *State) !void {
+pub fn init(state: *State, allocator: std.mem.Allocator, io: std.Io) !void {
     // TODO: INIT the State Structs Specially Configuration should happen here
+    if (state.config.current_platform == .Simulation) try sim_world.SimulationWorldInit(state, allocator, io);
     try sensors.init(state);
 }
 
 pub fn deinit(state: *State) void {
     sensors.deinit(state);
+    if (state.config.current_platform == .Simulation) sim_world.SimulationWorldDeinit(state);
 }
 
 pub fn tick(state: *State) !void {

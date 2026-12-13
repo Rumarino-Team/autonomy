@@ -2,10 +2,10 @@
 const std = @import("std");
 const rl = @import("raylib");
 const World = @import("../Context.zig").SimulationWorldContext;
-const abi = @import("Abi.zig");
+const abi = @import("../simulator/Abi.zig");
 const runtime = abi.runtime;
 const compile = abi.compile;
-const sim = @import("support.zig");
+const sim = @import("../simulator/SimulationWorld.zig");
 const math = @import("../math.zig");
 
 const max_index_vertices = std.math.maxInt(u16);

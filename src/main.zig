@@ -14,7 +14,7 @@ pub fn main(init: std.process.Init) !void {
 }
 
 fn run(init: std.process.Init) !void {
-    const SimSession = @import("simulator/Session.zig").Session;
+    const SimSession = @import("Context.zig").SimulationWorldContext;
     const allocator = init.arena.allocator();
     const args = try init.minimal.args.toSlice(allocator);
     var headless = false;
@@ -66,7 +66,7 @@ fn run(init: std.process.Init) !void {
 
 const Embedded = struct {
     const Visualizer = @import("Visualizer.zig");
-    const MeshCache = @import("simulator/VisualizerMeshCache.zig");
+    const MeshCache = @import("visualizer/VisualizerMeshCache.zig");
 
     viewer: Visualizer,
     cache: MeshCache.VisualizerMeshCache,

@@ -6,7 +6,8 @@ const context = @import("../Context.zig");
 const State = @import("../Context.zig").State;
 const zed_enabled = @import("build_options").zed_camera;
 const simulator_enabled = @import("build_options").simulator;
-const SimSession = if (simulator_enabled) @import("../simulator/Session.zig").Session else void;
+const SimSession = if (simulator_enabled) context.SimulationWorldContext else void;
+const SimulationWorld = if (simulator_enabled) @import("../simulator/SimulationWorld.zig") else void;
 /// Only usable when built with `-Dzed-camera`; guard every call with `zed_enabled`.
 const zed = ZedV4l2Driver;
 
@@ -282,7 +283,7 @@ pub const Device = struct {
             .simulator => {
                 if (!simulator_enabled) return error.CameraNotConfigured;
                 const session = self.simulator orelse return error.CameraNotConfigured;
-                try session.fillCameraSample(sample);
+                try SimulationWorld.fillCameraSample(session, sample);
                 _ = io;
             },
             .zed_v4l2 => {
