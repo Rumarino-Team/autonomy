@@ -487,6 +487,11 @@ pub fn bodyStates(world: *const World) []const runtime.BodyState {
     return world.states;
 }
 
+/// Simulated seconds advanced by one `SimulationWorldTick`.
+pub fn tickDuration(world: *const World) f64 {
+    return frame_ticks * timestep(world);
+}
+
 fn stepFailed(world: *World, err: anyerror) error{SimulationFailed} {
     std.log.warn("simulator step failed: {s}", .{@errorName(err)});
     world.failed = true;

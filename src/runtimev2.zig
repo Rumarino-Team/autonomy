@@ -23,8 +23,9 @@ pub const MicroController = micro.MicroController;
 pub const Networking = networking.Networking;
 pub const Visualize = visualizer.Visualize;
 
-pub fn init(state: *State, allocator: std.mem.Allocator, io: std.Io) !void {
+pub fn init(state: *State, config: Configuration, allocator: std.mem.Allocator, io: std.Io) !void {
     // TODO: INIT the State Structs Specially Configuration should happen here
+    context.initState(state, config);
     if (state.config.current_platform == .Simulation) try sim_world.SimulationWorldInit(state, allocator, io);
     try sensors.init(state);
 }

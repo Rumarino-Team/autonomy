@@ -225,6 +225,51 @@ pub fn forwardRotation(forward_body: Vector3f, alpha: f64) Error!Quaternionf {
     return .{ v[0], v[1], v[2], std.math.cos(alpha / 2) };
 }
 
+pub fn normalizedQuat(q: Quaternionf) Error!Quaternionf {
+    const n2 = @reduce(.Add, q * q);
+    if (!std.math.isFinite(n2) or n2 <= vec_eps * vec_eps) return error.InvalidQuaternion;
+    return normalize4f(q);
+}
+
+/// Point `forward_body` at `look_world` using only body X, then Z, then Y, each clamped
+/// to `±max_abs`. Heading (Z) is solved first, then nod (X), then twist (Y).
+/// A zero limit leaves that axis at `reference_q`.
+pub fn lookWithinLimits(forward_body: Vector3f, look_world: Vector3f, reference_q: Quaternionf, max_abs: Vector3f) Error!Quaternionf {
+    const axes = [3]Vector3f{ .{ 1, 0, 0 }, .{ 0, 1, 0 }, .{ 0, 0, 1 } };
+    const limits = [3]f64{ max_abs[0], max_abs[1], max_abs[2] };
+    const order = [3]usize{ 2, 0, 1 };
+    var q = try normalizedQuat(reference_q);
+    for (order) |i| {
+        const limit = @abs(limits[i]);
+        if (limit == 0) continue;
+        const angle = axisAimAngle(axes[i], forward_body, look_world, q) catch |err| switch (err) {
+            error.InvalidVector => continue,
+            else => |e| return e,
+        } orelse continue;
+        q = try normalizedQuat(quaternionMul(q, try forwardRotation(axes[i], std.math.clamp(angle, -limit, limit))));
+    }
+    return q;
+}
+
+fn axisAimAngle(axis_body: Vector3f, forward_body: Vector3f, look_world: Vector3f, reference_q: Quaternionf) Error!?f64 {
+    const axis_len = length3f(axis_body);
+    if (!std.math.isFinite(axis_len) or axis_len <= vec_eps) return error.InvalidVector;
+    const axis = normalize3f(axis_body);
+    const forward_len = length3f(forward_body);
+    if (!std.math.isFinite(forward_len) or forward_len <= vec_eps) return error.InvalidVector;
+    const forward = normalize3f(forward_body);
+    const look_len = length3f(look_world);
+    if (!std.math.isFinite(look_len) or look_len <= vec_eps) return error.InvalidVector;
+    const look = normalize3f(look_world);
+    const reference = try normalizedQuat(reference_q);
+    const f = forward - axis * @as(Vector3f, @splat(dot3f(axis, forward)));
+    if (length3f(f) <= vec_eps) return error.InvalidVector;
+    const look_body = quaternionRotate(quaternionConjugate(reference), look);
+    const l = look_body - axis * @as(Vector3f, @splat(dot3f(axis, look_body)));
+    if (length3f(l) <= vec_eps) return null;
+    return std.math.atan2(dot3f(axis, cross3f(f, l)), dot3f(f, l));
+}
+
 /// Body directions this vehicle can thrust along. Position commands off these
 /// directions are dropped, so an omitted axis (Proteus body X) never moves.
 /// Stored as an orthonormal basis of the directions you pass in.

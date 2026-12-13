@@ -9,7 +9,7 @@ pub fn control(state: *State) !void {
     if (state.mission.mission_id == .thruster_control) {
         state.control.thrusters = state.control.commanded_thrusters;
     } else {
-        state.control.thrusters = controlUpdate(state);
+        _ = controlUpdate(state);
     }
 }
 
