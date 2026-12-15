@@ -27,7 +27,7 @@ pub fn build(b: *std.Build) !void {
     build_options.addOption(bool, "peers", peers);
     build_options.addOption(bool, "zed_camera", zed_camera);
     build_options.addOption(bool, "nn", nn);
-    build_options.addOption(bool, "sim_realtime", sim_realtime or gui);
+    build_options.addOption(bool, "sim_realtime", sim_realtime);
     build_options.addOption(bool, "gui", gui);
     build_options.addOption(?[]const u8, "visualizer_host", visualizer_host);
     exe.root_module.addOptions("build_options", build_options);

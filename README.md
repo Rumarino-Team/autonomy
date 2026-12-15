@@ -14,9 +14,10 @@ sudo apt install build-essential cmake pkg-config python3 \
 ```sh
 git submodule update --init vendor/mujoco
 zig build -Dsimulator
-zig build run -Dsimulator                          # headless robosub mission
-zig build run -Dsimulator -- --realtime            # paced to wall-clock time
-zig build run -Dsimulator -- --gui                 # embedded raylib window (implies --realtime)
+zig build run -Dsimulator                          # headless, max speed (no wall-clock wait)
+zig build run -Dsimulator -- --realtime            # sleep each tick to match sim clock
+zig build run -Dsimulator -Doptimize=ReleaseFast   # faster physics + missions
+zig build run -Dsimulator -Dgui                    # embedded raylib window (still max speed unless --realtime)
 zig build run -Dsimulator -- --visualizer HOST     # UDP telemetry/commands to HOST
 ```
 

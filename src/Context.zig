@@ -373,6 +373,8 @@ pub const MissionContext = struct {
     /// Remaining goals in order. Entries past `goals_len` stay zeroed because the whole array is sent.
     goals: [goal_snapshot_len]Goal,
     goals_len: u8,
+    /// Wall-clock cutoff from `std.Io.Clock.awake`; `0` disables cooperative deadline checks.
+    deadline_ns: i96 = 0,
 
     /// Truncates at `step_text_len`.
     pub fn setStep(self: *MissionContext, text: []const u8) void {
@@ -476,6 +478,7 @@ pub const Configuration = struct {
     /// Thruster microcontroller tty (for example /dev/ttyACM0); null leaves the serial link off.
     pub const serial_device: ?[:0]const u8 = null;
     pub const serial_baud: u32 = protocol.serial_baud;
+    pub const parallel_missions_fuzz : bool  =  true;
 };
 
 comptime {

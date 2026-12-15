@@ -40,6 +40,13 @@ pub fn deinit(state: *State) void {
     if (Configuration.platform == .Simulation) sim_world.SimulationWorldDeinit(state);
 }
 
+pub fn checkMissionDeadline(state: *State, io: std.Io) !void {
+    const deadline_ns = state.mission.deadline_ns;
+    if (deadline_ns == 0) return;
+    const now = std.Io.Clock.awake.now(io).toNanoseconds();
+    if (now >= deadline_ns) return error.DeadlineExceeded;
+}
+
 pub fn tick(state: *State) !void {
     try SimulationWorldTick(state);
     try ReceiveSensor(state);

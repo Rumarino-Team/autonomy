@@ -104,7 +104,9 @@ fn lookAt(state: *const State, from: math.Vector3f, target: math.Vector3f) math.
 fn hold(state: *State) !void {
     track(state, true, true);
     state.control.direct_controlled_translation = null;
+    const io = state.simulator.io;
     while (state.mission.goals_len != 0) {
+        try runtime.checkMissionDeadline(state, io);
         const goal = state.mission.goals[0];
         state.control.target_position = goal.position;
         state.control.target_orientation = goal.look_at;
@@ -120,7 +122,9 @@ pub fn find(state: *State, cls: u8) !*const C.Object {
     track(state, true, true);
     state.control.direct_controlled_translation = null;
     var seen: usize = 0;
+    const io = state.simulator.io;
     while (true) {
+        try runtime.checkMissionDeadline(state, io);
         const perception = &state.perception;
         const len: usize = perception.seen_objects_len;
         for (perception.persistent_yolo_objects_array[seen..len]) |*object| {
@@ -163,7 +167,9 @@ pub fn circle(state: *State, object: *const C.Object) !void {
 }
 
 pub fn teleopMission(state: *State) !void {
+    const io = state.simulator.io;
     while (true) {
+        try runtime.checkMissionDeadline(state, io);
         track(state, false, true);
         // There is no computation in here because the idea is to have the 
         // receiveCommands function to get the instructions through an external 
@@ -174,11 +180,17 @@ pub fn teleopMission(state: *State) !void {
 
 pub fn ThrusterControl(state: *State) !void {
     state.mission.setStep("direct_thruster_control");
-    while (true) try runtime.tick(state);
+    const io = state.simulator.io;
+    while (true) {
+        try runtime.checkMissionDeadline(state, io);
+        try runtime.tick(state);
+    }
 }
 
 pub fn missionControl(state: *State) !void {
+    const io = state.simulator.io;
     while (true) {
+        try runtime.checkMissionDeadline(state, io);
         state.mission.setStep("waiting_for_mission_command");
         try runtime.tick(state);
         if (!state.mission.request.pending) continue;
