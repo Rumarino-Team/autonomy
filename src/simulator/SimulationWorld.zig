@@ -4,6 +4,7 @@
 const std = @import("std");
 const mj = @import("mujoco_c");
 const abi = @import("Abi.zig");
+const hydro = @import("Hydrodynamics.zig");
 const math = @import("../math.zig");
 const context = @import("../Context.zig");
 const runtime = abi.runtime;
@@ -173,10 +174,24 @@ pub fn SimulationWorldInit(state: *State, allocator: std.mem.Allocator, io: std.
                 transform(d.mocap_pos + 3 * k, d.mocap_quat + 4 * k, pose);
             }
         }
+        mj.mj_forward(m, d);
         try readBodies(world);
     }
 
-    // Simulated sensors: one sample per robot sensor, one detection slot per (sensor, body).
+    const robot = world.objects[0];
+    const hulls = robot.robot().hull_children;
+    errdefer for (world.hulls) |hull| hull.deinit(allocator);
+    for (0..hulls.count) |i| {
+        const h = compile.childAt(compile.Hull, world.robot_catalog.column("hulls"), world.robot_catalog.column("link_head_references"), hulls, i);
+        world.hulls[i] = try hydro.Hull.init(allocator, compile.rna.vec3s(robot.positions, h.vertex_start, h.vertex_count));
+    }
+
+    // Bounds are in object-local coordinates. Only the pose changes during a run.
+    world.local_bounds = try allocator.alloc(context.LocalBounds, world.objects.len);
+    errdefer allocator.free(world.local_bounds);
+    for (world.objects, world.local_bounds) |slot, *bounds| {
+        if (slot.body().tracked != 0) objectBounds(slot, &bounds.lo, &bounds.hi);
+    }
     world.samples = try allocator.alloc(runtime.SensorSample, world.sensor_len);
     @memset(world.samples, .{});
     world.detections = try allocator.alloc(runtime.Detection, world.sensor_len * world.objects.len);
@@ -206,7 +221,7 @@ pub fn SimulationWorldInit(state: *State, allocator: std.mem.Allocator, io: std.
     world.live = true;
 }
 
-/// Releases MuJoCo handles only; Zig allocations live until the mission arena resets.
+/// Release engine handles and the geometry caches. The mission arena owns the remaining scratch allocations.
 pub fn SimulationWorldDeinit(state: *State) void {
     const world = &state.simulator;
     if (!world.live) {
@@ -214,6 +229,8 @@ pub fn SimulationWorldDeinit(state: *State) void {
         return;
     }
     const allocator = world.allocator;
+    for (world.hulls) |hull| hull.deinit(allocator);
+    allocator.free(world.local_bounds);
     allocator.free(world.detections);
     allocator.free(world.samples);
     if (world.data) |data| mj.mj_deleteData(data);
@@ -226,23 +243,10 @@ pub fn SimulationWorldDeinit(state: *State) void {
 }
 
 pub fn SimulationWorldTick(state: *State) !void {
-    // Functions from old implementation TODO: We need to port it to the new code
-    // There is no Frame abstractions in this code.
+    return advanceFrame(state, true);
+}
 
-    // pub fn nextFrame(self: *Session, out: *Auv.Frame) !void {
-    // try self.advanceSimulation();
-    // var sample: Camera.Sample = .{};
-    // try self.fillCameraSample(&sample);
-    // const ComputerVision = @import("../ComputerVision.zig");
-    // var cv = try ComputerVision.State.init(self.scene.allocator);
-    // defer cv.deinit();
-    // try cv.update(&sample, out);
-    // for (state.simulator.) |force| forces.evaluate(force, self) catch |err| {
-    //     std.log.warn("simulator step failed: {s}", .{@errorName(err)});
-    //         self.failed = true;
-    //         return error.SimulationFailed;
-    //     };
-
+fn advanceFrame(state: *State, comptime allow_split: bool) !void {
     if (Configuration.platform != .Simulation) return;
     const world = &state.simulator;
     if (!world.live) return error.SimulationNotInitialized;
@@ -256,7 +260,11 @@ pub fn SimulationWorldTick(state: *State) !void {
     const robot = world.objects[0];
     const robot_entity = robot.robot();
     const links = world.robot_catalog.column("link_head_references");
-    for (0..frame_ticks) |_| {
+    const m = world.model.?;
+    // mj_step2 would substitute Euler for RK4. Keep the full step in that case.
+    const split = allow_split and m.opt.integrator != mj.mjINT_RK4;
+    var prepared = false;
+    for (0..frame_ticks) |substep| {
         if (world.failed) return error.SimulationFailed;
         if (world.tick == std.math.maxInt(u64)) return error.TickOverflow;
         const zero_wrench = runtime.Wrench{ .id = 0, .force = @splat(0), .torque = @splat(0) };
@@ -287,19 +295,16 @@ pub fn SimulationWorldTick(state: *State) !void {
                     const maxz = scratch.allocator().alloc(f64, w.len) catch |err| return stepFailed(world, err);
                     @memset(minz, std.math.inf(f64));
                     @memset(maxz, -std.math.inf(f64));
-                    const Wet = struct { lo: f64 = std.math.inf(f64), hi: f64 = -std.math.inf(f64) };
-                    var wet: [runtime.max_hulls]Wet = @splat(.{});
+                    var wet: [runtime.max_hulls]hydro.Extent = undefined;
+                    var hull_poses: [runtime.max_hulls]runtime.Pose = undefined;
                     const hull_count: usize = @intCast(robot_entity.hull_children.count);
                     for (0..hull_count) |hi| {
                         const h = compile.childAt(compile.Hull, world.robot_catalog.column("hulls"), links, robot_entity.hull_children, hi);
                         const index = compile.sceneBodyIndex(links, h.scene_bodies);
                         const hull_pose = poseCompose(bodyPose(bodies[index]), .{ .pos = fromAbi3(h.pos), .quat = fromAbi4(h.quat) });
                         const positions = compile.rna.vec3s(robot.positions, h.vertex_start, h.vertex_count);
-                        for (positions) |position| {
-                            const z = posePoint(hull_pose, fromAbi3(position))[2];
-                            wet[hi].lo = @min(wet[hi].lo, z);
-                            wet[hi].hi = @max(wet[hi].hi, z);
-                        }
+                        hull_poses[hi] = hull_pose;
+                        wet[hi] = world.hulls[hi].immersion(hull_pose, positions);
                         minz[index] = @min(minz[index], wet[hi].lo);
                         maxz[index] = @max(maxz[index], wet[hi].hi);
                     }
@@ -320,7 +325,7 @@ pub fn SimulationWorldTick(state: *State) !void {
                         const index = compile.sceneBodyIndex(links, h.scene_bodies);
                         const body = bodies[index];
                         if (maxz[index] <= 0) continue;
-                        const hull_pose = poseCompose(bodyPose(body), .{ .pos = fromAbi3(h.pos), .quat = fromAbi4(h.quat) });
+                        const hull_pose = hull_poses[hi];
                         const out = &world.fluid[index];
                         if (minz[index] <= 0 and extent.hi > 0) {
                             const fraction = if (extent.lo > 0) 1 else extent.hi / (extent.hi - extent.lo);
@@ -331,41 +336,11 @@ pub fn SimulationWorldTick(state: *State) !void {
                                 fromAbi3(body.com),
                             );
                         }
-                        var pressure_linear: runtime.Vec3 = @splat(0);
-                        var pressure_angular: runtime.Vec3 = @splat(0);
-                        var skin_linear: runtime.Vec3 = @splat(0);
-                        var skin_angular: runtime.Vec3 = @splat(0);
-                        const positions = compile.rna.vec3s(robot.positions, h.vertex_start, h.vertex_count);
-                        var vertex: usize = 0;
-                        while (vertex < positions.len) : (vertex += 3) {
-                            const a = posePoint(hull_pose, fromAbi3(positions[vertex]));
-                            const b = posePoint(hull_pose, fromAbi3(positions[vertex + 1]));
-                            const d = posePoint(hull_pose, fromAbi3(positions[vertex + 2]));
-                            var normal = math.cross3f(b - a, d - a);
-                            const twice = math.length3f(normal);
-                            if (twice < 1e-6) continue;
-                            normal = normal * @as(runtime.Vec3, @splat(1 / twice));
-                            const center = (a + b + d) * @as(runtime.Vec3, @splat(1.0 / 3.0));
-                            if (minz[index] <= 0 and center[2] <= 0) continue;
-                            const arm = center - fromAbi3(body.com);
-                            const relative = world.current - (fromAbi3(body.linear_vel) + math.cross3f(fromAbi3(body.angular_vel), arm));
-                            const vn = math.dot3f(relative, normal);
-                            if (vn < -1e-12) {
-                                const f = relative * @as(runtime.Vec3, @splat(math.length3f(relative) * -vn * 0.5 * twice));
-                                pressure_linear += f;
-                                pressure_angular += math.cross3f(arm, f);
-                            }
-                            const tangent = relative - normal * @as(runtime.Vec3, @splat(vn));
-                            if (math.dot3f(tangent, tangent) > 1e-9) {
-                                const f = tangent * @as(runtime.Vec3, @splat(0.5 * twice));
-                                skin_linear += f;
-                                skin_angular += math.cross3f(arm, f);
-                            }
-                        }
+                        const drag = world.hulls[hi].drag(hull_pose, body, world.current, minz[index] <= 0);
                         const rho = world.water_density;
                         const frame = math.quaternionMul(bodyPose(body).quat, fromAbi4(h.coefficient_frame));
-                        out.force = toAbi3(fromAbi3(out.force) + coefficients(pressure_linear, frame, fromAbi3(h.drag), 0.5 * rho) + coefficients(skin_linear, frame, fromAbi3(h.skin), rho));
-                        out.torque = toAbi3(fromAbi3(out.torque) + coefficients(pressure_angular, frame, fromAbi3(h.drag), 0.5 * rho) + coefficients(skin_angular, frame, fromAbi3(h.skin), rho));
+                        out.force = toAbi3(fromAbi3(out.force) + coefficients(drag.pressure_linear, frame, fromAbi3(h.drag), 0.5 * rho) + coefficients(drag.skin_linear, frame, fromAbi3(h.skin), rho));
+                        out.torque = toAbi3(fromAbi3(out.torque) + coefficients(drag.pressure_angular, frame, fromAbi3(h.drag), 0.5 * rho) + coefficients(drag.skin_angular, frame, fromAbi3(h.skin), rho));
                     }
                 }
                 for (w, 0..) |*wrench, index| {
@@ -416,7 +391,6 @@ pub fn SimulationWorldTick(state: *State) !void {
                 !finite3(fromAbi3(wrench.force)) or !finite3(fromAbi3(wrench.torque)))
                 return stepFailed(world, error.InvalidWrench);
         }
-        const m = world.model.?;
         const d = world.data.?;
         @memset(d.xfrc_applied[0..@intCast(6 * m.nbody)], 0);
         for (world.wrenches, world.body_ids) |wrench, id| {
@@ -424,7 +398,21 @@ pub fn SimulationWorldTick(state: *State) !void {
             xyzAbi(out, wrench.force);
             xyzAbi(out + 3, wrench.torque);
         }
-        mj.mj_step(m, d);
+        if (prepared) mj.mj_step2(m, d) else mj.mj_step(m, d);
+        // The next step's position and velocity stages provide exactly the
+        // post-integration state needed here. Only applied forces change before
+        // step2. Finish the full forward pass at frame boundaries and whenever
+        // contacts need solved forces for readback.
+        prepared = split and substep + 1 < frame_ticks;
+        if (prepared) {
+            mj.mj_step1(m, d);
+            if (d.ncon != 0) {
+                mj.mj_forwardSkip(m, d, mj.mjSTAGE_VEL, 0);
+                prepared = false;
+            }
+        } else {
+            mj.mj_forward(m, d);
+        }
         readBodies(world) catch |err| return stepFailed(world, err);
         world.tick += 1;
 
@@ -495,13 +483,8 @@ fn validateReadback(world: *const World) !void {
 /// `@embedFile` is byte-aligned. Catalog blobs are kept in an aligned image for row access.
 fn alignedEmbed(comptime file: anytype) []const u8 {
     const Storage = struct {
-        var ready = false;
-        var bytes: [file.len]u8 align(@alignOf(u64)) = undefined;
+        const bytes: [file.len]u8 align(@alignOf(u64)) = file.*;
     };
-    if (!Storage.ready) {
-        @memcpy(Storage.bytes[0..], file);
-        Storage.ready = true;
-    }
     return &Storage.bytes;
 }
 
@@ -657,11 +640,10 @@ fn buildMujocoModel(world: *World) !void {
     if (world.data == null) return error.OutOfMemory;
 }
 
-/// Runs `mj_forward` and copies body poses, velocities and contacts into `states` / `contacts`.
+/// Copy refreshed body poses, velocities and solved contacts.
 fn readBodies(world: *World) !void {
     const m = world.model.?;
     const d = world.data.?;
-    mj.mj_forward(m, d);
     world.contacts.clearRetainingCapacity();
     for (world.states, 0..) |*body_state, i| {
         const id: usize = @intCast(world.body_ids[i]);
@@ -954,9 +936,8 @@ fn cameraSample(
     for (scene.objects, bodies, 0..) |slot, body, index| {
         const e = slot.body();
         if (e.tracked == 0 or index == sensor_body) continue;
-        var lo: runtime.Vec3 = undefined;
-        var hi: runtime.Vec3 = undefined;
-        objectBounds(slot, &lo, &hi);
+        const lo = scene.local_bounds[index].lo;
+        const hi = scene.local_bounds[index].hi;
         var observation: runtime.Detection = .{
             .id = e.id,
             .cls = e.cls,
@@ -1033,4 +1014,44 @@ fn addForce(w: *runtime.Wrench, f: runtime.Vec3, p: runtime.Vec3, com: runtime.V
     const arm = p - com;
     w.force = toAbi3(fromAbi3(w.force) + f);
     w.torque = toAbi3(fromAbi3(w.torque) + math.cross3f(arm, f));
+}
+
+test "split stepping matches full forward passes in open water and contact" {
+    if (Configuration.platform != .Simulation) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var reference: State = undefined;
+    var optimized: State = undefined;
+    context.initState(&reference);
+    context.initState(&optimized);
+    try SimulationWorldInit(&reference, arena.allocator(), std.testing.io);
+    defer SimulationWorldDeinit(&reference);
+    try SimulationWorldInit(&optimized, arena.allocator(), std.testing.io);
+    defer SimulationWorldDeinit(&optimized);
+    const a = &reference.simulator;
+    const b = &optimized.simulator;
+    a.realtime = false;
+    b.realtime = false;
+    for (0..2) |scenario| {
+        if (scenario == 1) {
+            // Lower Hydrus until it just touches the course floor.
+            for ([_]*World{ a, b }) |world| {
+                const d = world.data.?;
+                for (0..150) |i| {
+                    d.qpos[2] = 2 + 0.01 * @as(f64, @floatFromInt(i));
+                    mj.mj_forward(world.model.?, d);
+                    if (d.ncon > 0) break;
+                }
+                try readBodies(world);
+                try std.testing.expect(world.contacts.items.len > 0);
+            }
+        }
+        for (0..8) |_| {
+            try advanceFrame(&reference, false);
+            try advanceFrame(&optimized, true);
+            try std.testing.expectEqualDeep(a.states, b.states);
+            try std.testing.expectEqualDeep(a.contacts.items, b.contacts.items);
+            try std.testing.expectEqualDeep(a.observation, b.observation);
+        }
+    }
 }

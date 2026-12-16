@@ -74,8 +74,8 @@ pub fn controlUpdate(state: *State) []f64 {
     // SLAM axes have a measured velocity; direct and IBVS axes do not.
     const velocity_ok = @select(bool, direct_ok, @as(context.AxisOk, @splat(false)), position_ok);
 
-    const thrust_direction = math.ThrustDirections.fromTamLinearForces(&state.control.tam) catch unreachable;
-    const moments = math.ThrustDirections.fromTamMoments(&state.control.tam) catch unreachable;
+    const thrust_direction = state.control.force_directions;
+    const moments = state.control.moment_directions;
     const odom = state.control.odometry;
     const vel = state.control.velocity_pid;
     // Zero on the first frame: no integral, no derivative.

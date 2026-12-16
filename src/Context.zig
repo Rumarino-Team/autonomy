@@ -318,6 +318,8 @@ pub const ControlContext = struct {
 
     /// Row i maps the body wrench {Fx, Fy, Fz, Mx, My, Mz} to thruster i. Unused rows stay zero.
     tam: [thruster_count]Vector6,
+    force_directions: math.ThrustDirections,
+    moment_directions: math.ThrustDirections,
     ibvs_interaction: [ControlVariables][IBVSDOF]f64,
     goal_dist_threshold: f64,
     thrustor_saturate: f64,
@@ -394,6 +396,9 @@ const runtime =  abi.runtime;
 const compile =  abi.compile;
 
 const mj = @import("mujoco_c");
+// Native builds can carry the context without importing the MuJoCo bindings.
+const Model = if (build.simulator) mj.mjModel else opaque {};
+const ModelData = if (build.simulator) mj.mjData else opaque {};
 
 pub const Force = enum { gravity, hydrodynamics, thrusters };
 
@@ -419,6 +424,7 @@ pub const SimulationWorldContext = struct {
     // OLD SCENES DATA
     allocator: std.mem.Allocator,
     objects: []const compile.BodySlot,
+    local_bounds: []LocalBounds = &.{},
     robot_spawn_pose: ?runtime.Pose = null,
     thruster_len: u8,
     sensor_len: u8,
@@ -430,8 +436,8 @@ pub const SimulationWorldContext = struct {
     
     
     // MUJOCO BACKEND DATA: engine handles; `states` and `contacts` are refreshed after every step.
-    model: ?*mj.mjModel = null,
-    data: ?*mj.mjData = null,
+    model: ?*Model = null,
+    data: ?*ModelData = null,
     body_ids: []c_int = &.{},
     states: []runtime.BodyState = &.{},
     contacts: std.ArrayList(runtime.Contact) = .empty,
@@ -443,6 +449,7 @@ pub const SimulationWorldContext = struct {
     observation: runtime.Observation = .{},
 
     wrenches: []runtime.Wrench,
+    hulls: [runtime.max_hulls]@import("simulator/Hydrodynamics.zig").Hull = @splat(.{}),
     fluid: []runtime.Wrench,
     previous_linear: []compile.Vec3f,
     previous_angular: []compile.Vec3f,
@@ -458,6 +465,8 @@ pub const SimulationWorldContext = struct {
     live: bool = false,
     started: std.Io.Clock.Timestamp,
 };
+
+pub const LocalBounds = struct { lo: Vector3, hi: Vector3 };
 
 // Initial Configuration
 
@@ -479,6 +488,11 @@ pub const Configuration = struct {
     pub const serial_device: ?[:0]const u8 = null;
     pub const serial_baud: u32 = protocol.serial_baud;
     pub const parallel_missions_fuzz : bool  =  true;
+};
+
+
+pub const ThreadPool = struct{
+    const worker_count = 8;
 };
 
 comptime {
@@ -563,8 +577,7 @@ pub fn initState(state: *State) void {
             control.odometry = hydrus_odometry;
             control.ibvs_interaction = @splat(@splat(0));
             control.ibvs_interaction[0..hydrus_interaction.len].* = hydrus_interaction;
-            control.tam = @splat(@splat(0));
-            control.tam[0..hydrus_tam.len].* = hydrus_tam;
+            setAllocation(control, &hydrus_tam);
             state.mission.mission_id = .prequalify_robosub;
         },
         .proteus => {
@@ -601,11 +614,18 @@ pub fn initState(state: *State) void {
             control.target_ibvs_camera_vector.height = 0.35;
             control.ibvs_interaction = @splat(@splat(0));
             control.ibvs_interaction[0..proteus_interaction.len].* = proteus_interaction;
-            control.tam = @splat(@splat(0));
-            control.tam[0..proteus_tam.len].* = proteus_tam;
+            setAllocation(control, &proteus_tam);
             state.mission.mission_id = .mission_control;
         },
     }
+}
+
+/// The two control projections depend only on the robot's allocation matrix.
+fn setAllocation(control: *ControlContext, comptime rows: []const Vector6) void {
+    control.tam = @splat(@splat(0));
+    @memcpy(control.tam[0..rows.len], rows);
+    control.force_directions = comptime math.ThrustDirections.fromTamLinearForces(rows) catch unreachable;
+    control.moment_directions = comptime math.ThrustDirections.fromTamMoments(rows) catch unreachable;
 }
 
 fn rowIsZero(row: Vector6) bool {
