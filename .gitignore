@@ -16,6 +16,9 @@ zig-pkg/
 .zig-cache/
 .zig-cache-test
 
+.venv/
+
 # Generated tinygrad C (~50MB); re-export with tools/export_nn_c.py
 vendor/nn/yolo.c
 vendor/nn/stereo.c
+*json
