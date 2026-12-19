@@ -57,24 +57,3 @@ pub fn tick(state: *State) !void {
     try Networking(state); // TODO: Networking Interactions  Send and receive data.
     try Visualize(state); // Optional Render GUI (state);
 }
-
-pub fn tick_core2(state: *State) void {
-    _ = state;
-
-    //  The idea of this is to have another routine for
-    // Another core. Implementing a ThreadPool that is a assigned to the number
-    //  of Physical Workers Cores in the CPU
-
-    //  We can coordinate and syncronize work between ticks.
-    //  Ideally we should have have a double buffer swap buffer approach for data syncronization
-
-
-    // Also We should try to not put importants things in  here.
-    //  I'm expecting to run in parallel otehr computer Vision things only
-
-
-    // Before putting things in another threads you have to submit a
-    //  diagram that explains  sequence diagram and Scheduling diagram of the algorithms
-    //  it has to be documented that the algorithm is actually parallel
-    //  and bring performance improvements into the system.
-}

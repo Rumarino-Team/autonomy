@@ -2,7 +2,12 @@
 
 Schedule lines (kernel count, ms, cache hit/miss) print when DEBUG>=3, e.g.:
 
-  CACHELEVEL=0 DEV=CPU:CLANG DEBUG=3 SCACHE=2 python tinygrad_models/mnist.py
+  CACHELEVEL=0 DEV=CPU:LLVM DEBUG=3 SCACHE=2 python tinygrad_models/mnist.py
+
+  GPU (needs host C compiler for HCQ CPU kernels):
+
+  sudo apt install clang   # or conda-forge clang on PATH
+  CACHELEVEL=0 DEV=NV DEBUG=3 SCACHE=2 python tinygrad_models/mnist.py
 
 Run twice: first should say CACHE MISS, second often yellow "cache hit" (memory or disk).
 
@@ -14,6 +19,13 @@ Richer timeline after a run with VIZ=1:
 from __future__ import annotations
 
 import os
+import shutil
+
+os.environ.setdefault("VALIDATE_WITH_CPU", "0")
+# Host-side kernels (timing, copies) compile on CPU; prefer Clang over broken LLVM IR on Linux.
+_dev = os.environ.get("DEV", "")
+if shutil.which("clang") and "CPU:CLANG" not in _dev:
+    os.environ["DEV"] = f"{_dev};CPU:CLANG" if _dev else "CPU:CLANG"
 
 from tinygrad import Tensor, GlobalCounters, nn
 from tinygrad.helpers import getenv, profile_marker
