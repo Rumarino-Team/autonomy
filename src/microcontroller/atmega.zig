@@ -1,13 +1,11 @@
-//! Proteus thruster firmware for the ATmega328P (Arduino Uno, 16 MHz).
-//! Speaks the serial protocol in src/microcontroller/protocol.zig, shared with
-//! the runtime. No Arduino core and no MicroZig. Registers are the datasheet
-//! data-space addresses.
-//!
-//! The Timer1 servo pulse scheduler is derived from Arduino's Servo library
-//! AVR implementation, Copyright (c) 2009 Michael Margolis.
-//! SPDX-License-Identifier: LGPL-2.1-or-later
-
 const protocol = @import("proteus_protocol");
+
+
+const MicroHostState = struct {
+
+};
+
+
 
 const cpu_hz: u32 = 16_000_000;
 const thruster_count = protocol.thruster_count;

@@ -203,10 +203,8 @@ pub const MicroControllerContext = struct {
 pub const NetworkingContext = struct {
     io: std.Io = undefined,
     socket: ?std.Io.net.Socket = null,
-    /// Visualizer address; datagrams from any other sender are dropped.
-    visualizer: std.Io.net.IpAddress = undefined,
+    ip_address: std.Io.net.IpAddress = undefined,
     received_packets: u32 = 0,
-    rejected_packets: u32 = 0,
     send_errors: u32 = 0,
 };
 
@@ -515,7 +513,7 @@ pub const State = struct {
 /// The robot tables are checked at compile time by `assertRobot`.
 pub fn initState(state: *State) void {
     state.visualizer = .{};
-    // The socket is opened by networking.init.
+    // The socket is opened by networking.NetworkingInit.
     state.networking = .{};
     // The serial port is opened by micro.init.
     state.micro = .{};

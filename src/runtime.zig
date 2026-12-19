@@ -27,7 +27,7 @@ pub fn init(state: *State, allocator: std.mem.Allocator, io: std.Io) !void {
     context.initState(state);
     if (Configuration.platform == .Simulation) try sim_world.SimulationWorldInit(state, allocator, io);
     try sensors.init(state);
-    try networking.init(state, io);
+    try networking.NetworkingInit(state, io);
     try micro.init(state, io);
     try visualizer.init(state, allocator);
 }
@@ -53,7 +53,7 @@ pub fn tick(state: *State) !void {
     try Perception(state);
     try LocalPlanning(state);
     try control(state);
-    try MicroController(state); // TODO: Send data through UART to Motors
-    try Networking(state); // TODO: Networking Interactions  Send and receive data.
-    try Visualize(state); // Optional Render GUI (state);
+    try MicroController(state); 
+    try Networking(state); 
+    try Visualize(state); 
 }
