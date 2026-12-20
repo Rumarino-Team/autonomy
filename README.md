@@ -33,3 +33,13 @@ cmake -S vendor/mujoco -B vendor/mujoco/build -DFETCHCONTENT_FULLY_DISCONNECTED=
 ```sh
 TODO: STILL IN DEVELOPMENT
 ```
+
+ZED 2i capture uses V4L2 for video and hidraw for the MCU IMU. Install a udev rule so the process can open the HID device, for example:
+
+```
+KERNEL=="hidraw*", ATTRS{idVendor}=="2b03", ATTRS{idProduct}=="f681", MODE="0666"
+KERNEL=="hidraw*", ATTRS{idVendor}=="2b03", ATTRS{idProduct}=="f781", MODE="0666"
+KERNEL=="hidraw*", ATTRS{idVendor}=="2b03", ATTRS{idProduct}=="f881", MODE="0666"
+```
+
+Build the Linux camera path with `zig build -Dzed-camera`.

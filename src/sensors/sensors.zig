@@ -14,6 +14,8 @@ const compile = abi.compile;
 const max_sim_sensors = 64;
 /// Only usable when built with `-Dzed-camera`; guard every call with `zed_enabled`.
 const zed = ZedV4l2Driver;
+const zed_hid = if (simulator_enabled) struct {} else @import("zed_hid.zig");
+var linux_imu: if (simulator_enabled) void else ?zed_hid.Device = if (simulator_enabled) {} else null;
 
 /// ZED 2i side-by-side capture through V4L2 (YUYV) on Linux.
 /// Uses mmap streaming: the driver fills a ring of kernel buffers mapped into this process,
@@ -178,7 +180,7 @@ const ZedV4l2Driver = struct {
             @as(u64, @intCast(buf.timestamp.tv_usec)) * std.time.ns_per_us;
     }
 
-    fn dequeue(fd: c_int) !?Buffer {
+    pub fn dequeue(fd: c_int) !?Buffer {
         var buf = std.mem.zeroes(Buffer);
         buf.type = c.V4L2_BUF_TYPE_VIDEO_CAPTURE;
         buf.memory = c.V4L2_MEMORY_MMAP;
@@ -310,13 +312,17 @@ pub const Device = struct {
 
 /// Points `sensor.rgb` at the newest driver buffer without copying it.
 pub fn captureV4l2Frame(sensor: *context.SensorContext, v4l2: *context.V4l2Data) !void {
+    if (!try acquireCameraFrame(sensor, v4l2, true)) return error.V4l2Timeout;
+}
+
+fn acquireCameraFrame(sensor: *context.SensorContext, v4l2: *context.V4l2Data, comptime blocking: bool) !bool {
     if (!zed_enabled) return error.ZedCameraNotBuilt;
     if (v4l2.held_index) |index| {
         v4l2.held_index = null;
         try zed.enqueue(v4l2.fd, index);
     }
 
-    const buf = try zed.dequeueLatest(v4l2.fd);
+    const buf = if (blocking) try zed.dequeueLatest(v4l2.fd) else (try dequeueLatestNonblock(v4l2.fd)) orelse return false;
     errdefer zed.enqueue(v4l2.fd, buf.index) catch {};
     if (buf.index >= v4l2.buffer_len) return error.V4l2BadBufferIndex;
     if (buf.bytesused < @as(usize, v4l2.stride) * v4l2.height) return error.V4l2ShortFrame;
@@ -331,13 +337,27 @@ pub fn captureV4l2Frame(sensor: *context.SensorContext, v4l2: *context.V4l2Data)
         .timestamp_ns = zed.timestampNs(&buf),
         .sequence = buf.sequence,
     };
+    return true;
 }
 
-/// Generates IMU, pressure, pose, and camera readings from the current world state.
-pub fn captureSimulation(sim: *context.SensorSimulatedData, world: *const context.SimulationWorldContext) !void {
-    if (comptime simulator_enabled) return captureSimulationEnabled(sim, world);
-    return error.SimulatorNotBuilt;
+fn dequeueLatestNonblock(fd: c_int) !?zed.Buffer {
+    var latest = (try zed.dequeue(fd)) orelse return null;
+    while (try zed.dequeue(fd)) |newer| {
+        try zed.enqueue(fd, latest.index);
+        latest = newer;
+    }
+    if (latest.flags & zed.c.V4L2_BUF_FLAG_ERROR != 0) {
+        try zed.enqueue(fd, latest.index);
+        return null;
+    }
+    return latest;
 }
+
+pub fn captureSimulation(sim: *context.SensorSimulatedData, world: *const context.SimulationWorldContext) !void {
+    if (comptime !simulator_enabled) return error.SimulatorNotBuilt;
+    return captureSimulationEnabled(sim, world);
+}
+
 
 fn captureSimulationEnabled(sim: *context.SensorSimulatedData, world: *const context.SimulationWorldContext) !void {
     if (!world.live) return error.SimulationNotInitialized;
@@ -648,34 +668,96 @@ fn openV4l2(sensor: *context.SensorContext, device_path: []const u8) !void {
 
 pub fn init(state: *State) !void {
     switch (context.Configuration.platform) {
-        .Linux => try openV4l2(&state.sensor, context.Configuration.camera_device),
+        .Linux => {
+            if (comptime simulator_enabled) unreachable;
+            try openV4l2(&state.sensor, context.Configuration.camera_device);
+            errdefer zed.close(
+                state.sensor.platform_data.Linux.fd,
+                state.sensor.platform_data.Linux.buffers[0..state.sensor.platform_data.Linux.buffer_len],
+                state.sensor.platform_data.Linux.streaming,
+            );
+            if (!zed_enabled) return error.ZedCameraNotBuilt;
+            linux_imu = try zed_hid.Device.open();
+            state.sensor.imu_hid_fd = linux_imu.?.fd;
+        },
         .Simulation => {
             state.sensor.platform_data = .{ .Simulation = .{} };
             const sim = &state.sensor.platform_data.Simulation;
             try initSimulation(sim, &state.simulator);
             try captureSimulation(sim, &state.simulator);
-            publishSimulationImu(&state.sensor, sim);
+            try publishSimulationImu(&state.sensor);
         },
     }
 }
 
 pub fn deinit(state: *State) void {
     switch (state.sensor.platform_data) {
-        .Linux => |*v4l2| if (zed_enabled) zed.close(v4l2.fd, v4l2.buffers[0..v4l2.buffer_len], v4l2.streaming),
+        .Linux => |*v4l2| {
+            if (comptime !simulator_enabled) {
+                if (linux_imu) |*imu| {
+                    imu.close();
+                    linux_imu = null;
+                }
+            }
+            state.sensor.imu_hid_fd = -1;
+            if (zed_enabled) zed.close(v4l2.fd, v4l2.buffers[0..v4l2.buffer_len], v4l2.streaming);
+        },
         .Simulation => |*sim| if (simulator_enabled) deinitSimulation(sim, state.simulator.allocator),
     }
 }
 
-fn publishSimulationImu(sensor: *context.SensorContext, sim: *const context.SensorSimulatedData) void {
-    sensor.imu = .{
-        .linear_acceleration = sim.accel,
-        .angular_velocity = sim.gyro,
-        .orientation = sim.imu_quat,
+fn publishSimulationImu(sensor: *context.SensorContext) !void {
+    const simulation_data = sensor.platform_data.Simulation;
+    try sensor.imu_buffer.append(.{
+        .linear_acceleration = simulation_data.accel,
+        .angular_velocity = simulation_data.gyro,
+        .orientation = simulation_data.imu_quat,
         .magnetic_field = null,
         .temperature_c = 0,
-        .timestamp_ns = sim.timestamp_ns,
-    };
+        .timestamp_ns = simulation_data.timestamp_ns,
+    });
     sensor.imu_ok = true;
+}
+
+pub fn acquireCamera(state: *State) !bool {
+    return switch (state.sensor.platform_data) {
+        .Linux => |*v4l2| acquireCameraFrame(&state.sensor, v4l2, false),
+        .Simulation => false,
+    };
+}
+
+pub fn acquireImu(state: *State) !void {
+    if (comptime simulator_enabled) return else {
+        const imu = if (linux_imu) |*device| device else return error.ImuNotConfigured;
+        const sample = imu.readImu() catch |err| switch (err) {
+            error.WouldBlock, error.HidShortReport, error.HidUnexpectedReport => return,
+            else => return err,
+        } orelse return;
+        try state.sensor.imu_buffer.append(sample);
+    }
+}
+
+pub fn consumeImu(state: *State) void {
+    const sensor = &state.sensor;
+    const samples = sensor.imu_buffer.measurements();
+
+    sensor.imu_ok = samples.len != 0;
+
+    if (!sensor.imu_ok) return;
+
+    sensor.imu = samples[samples.len - 1];
+}
+
+pub fn cameraFd(state: *const State) !std.posix.fd_t {
+    return switch (state.sensor.platform_data) {
+        .Linux => |v4l2| v4l2.fd,
+        .Simulation => error.CameraNotConfigured,
+    };
+}
+
+pub fn imuFd(state: *const State) ?std.posix.fd_t {
+    if (state.sensor.imu_hid_fd < 0) return null;
+    return state.sensor.imu_hid_fd;
 }
 
 pub fn ReceiveSensor(state: *State) !void {
@@ -686,8 +768,8 @@ pub fn ReceiveSensor(state: *State) !void {
         },
         .Simulation => |*sim| {
             state.sensor.imu_buffer.reset();
-            try captureSimulation(sim, &state.simulator);
-            publishSimulationImu(&state.sensor, sim);
+            try captureSimulationEnabled(sim, &state.simulator);
+            try publishSimulationImu(&state.sensor);
         },
     }
 }

@@ -217,6 +217,8 @@ pub const SensorContext = struct {
         .timestamp_ns = 0,
     },
     imu_ok: bool = false,
+    /// Linux ZED MCU hidraw fd. `-1` when the HID IMU is closed.
+    imu_hid_fd: c_int = -1,
 };
 
 pub const VisualizerContext = struct {
@@ -544,6 +546,10 @@ pub const State = struct {
     control: ControlContext,
     perception: PerceptionContext,
     mission: MissionContext,
+    /// Linux camera/IMU poll ring. Unused on simulator builds.
+    io_uring: if (build.simulator) void else std.os.linux.IoUring = if (build.simulator) {} else undefined,
+    camera_poll_armed: bool = false,
+    imu_poll_armed: bool = false,
 };
 
 /// Resets every context and loads the tuning of `Configuration.robot`.
@@ -560,6 +566,8 @@ pub fn initState(state: *State) void {
     state.perception = std.mem.zeroes(PerceptionContext);
     state.perception.estimated_attitude = .{ 0, 0, 0, 1 };
     state.mission = std.mem.zeroes(MissionContext);
+    state.camera_poll_armed = false;
+    state.imu_poll_armed = false;
 
     const camera_forward: Vector3 = .{ 0, 1, 0 };
     // TODO: Untuned starting point for the inner velocity loop; tune on each robot.

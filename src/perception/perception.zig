@@ -1,6 +1,7 @@
 const context = @import("../Context.zig");
 const State = context.State;
-const SimulationWorld = @import("../simulator/SimulationWorld.zig");
+const simulator_enabled = @import("build_options").simulator;
+const SimulationWorld = if (simulator_enabled) @import("../simulator/SimulationWorld.zig") else struct {};
 const vio = @import("vio.zig");
 
 var vio_state: vio.VioState = .{};
