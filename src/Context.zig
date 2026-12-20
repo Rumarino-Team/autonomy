@@ -85,7 +85,7 @@ const CameraType =  enum(u8){
     // I'm not considering other type of cameras for now
 };
 
-pub const PixelFormat = enum(u8) { rgb8, bgr8, rgba8, mono8, yuyv };
+pub const PixelFormat = enum(u8) { rgb8, bgr8, rgba8, mono8, yuyv, ba10 };
 pub const DepthEncoding = enum(u8) { u16_mm, f32_m };
 pub const DistortionModel = enum(u8) { none, plumb_bob, equidistant }; // radtan / fisheye
 pub const CameraIntrinsics = struct {
@@ -219,6 +219,20 @@ pub const SensorContext = struct {
     imu_ok: bool = false,
     /// Linux ZED MCU hidraw fd. `-1` when the HID IMU is closed.
     imu_hid_fd: c_int = -1,
+    /// Linux ZED X Nano right eye. `null` on ZED 2i and simulation.
+    right: ?V4l2Data = null,
+    /// Latest right-eye view; on Nano this aliases a mapped V4L2 buffer.
+    rgb_right: ImageFrame = .{
+        .data = &.{},
+        .width = 0,
+        .height = 0,
+        .stride = 0,
+        .format = .ba10,
+        .timestamp_ns = 0,
+        .sequence = 0,
+    },
+    /// Linux ZED X SPSC IMU fd. `-1` when the SPSC device is closed.
+    imu_spsc_fd: c_int = -1,
 };
 
 pub const VisualizerContext = struct {
@@ -549,6 +563,7 @@ pub const State = struct {
     /// Linux camera/IMU poll ring. Unused on simulator builds.
     io_uring: if (build.simulator) void else std.os.linux.IoUring = if (build.simulator) {} else undefined,
     camera_poll_armed: bool = false,
+    camera_right_poll_armed: bool = false,
     imu_poll_armed: bool = false,
 };
 
@@ -567,6 +582,7 @@ pub fn initState(state: *State) void {
     state.perception.estimated_attitude = .{ 0, 0, 0, 1 };
     state.mission = std.mem.zeroes(MissionContext);
     state.camera_poll_armed = false;
+    state.camera_right_poll_armed = false;
     state.imu_poll_armed = false;
 
     const camera_forward: Vector3 = .{ 0, 1, 0 };

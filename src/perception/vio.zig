@@ -245,6 +245,12 @@ fn sampleGray(image: context.ImageFrame, x: u32, y: u32, left_width: u32) u8 {
             const i = @as(usize, y) * stride + x * 2;
             return if (i < image.data.len) image.data[i] else 0;
         },
+        .ba10 => {
+            const i = @as(usize, y) * stride + x * 2;
+            if (i + 1 >= image.data.len) return 0;
+            const raw = std.mem.readInt(u16, image.data[i..][0..2], .little);
+            return @intCast(raw >> 8);
+        },
         .rgb8, .bgr8 => {
             const i = @as(usize, y) * stride + x * 3;
             if (i + 2 >= image.data.len) return 0;
@@ -267,6 +273,7 @@ fn defaultStride(image: context.ImageFrame) u32 {
     return switch (image.format) {
         .mono8 => image.width,
         .yuyv => image.width * 2,
+        .ba10 => image.width * 2,
         .rgb8, .bgr8 => image.width * 3,
         .rgba8 => image.width * 4,
     };

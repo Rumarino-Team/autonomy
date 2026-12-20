@@ -17,7 +17,10 @@ pub fn build(b: *std.Build) !void {
 
     const simulator = b.option(bool, "simulator", "Compile the native Zig/MuJoCo simulator") orelse false;
     const peers = b.option(bool, "peers", "Compile UDP peer endpoints") orelse false;
-    const zed_camera = b.option(bool, "zed-camera", "Enable ZED V4L2 capture backend (no ZED SDK)") orelse false;
+    const zed_camera = b.option(bool, "zed-camera", "Enable ZED 2i V4L2 capture backend (no ZED SDK)") orelse false;
+    const zed_x_nano = b.option(bool, "zed-x-nano", "Enable ZED X Nano dual V4L2 + SPSC IMU capture (no ZED SDK)") orelse false;
+    if (zed_camera and zed_x_nano) @panic("use either -Dzed-camera or -Dzed-x-nano, not both");
+    const v4l2_capture = zed_camera or zed_x_nano;
     const nn = b.option(bool, "nn", "Link tinygrad-exported detection and stereo C networks") orelse false;
     const sim_realtime = b.option(bool, "sim-realtime", "Pace simulation to wall-clock time") orelse false;
     const gui = b.option(bool, "gui", "Open the embedded visualizer window (-Dsimulator)") orelse false;
@@ -26,12 +29,13 @@ pub fn build(b: *std.Build) !void {
     build_options.addOption(bool, "simulator", simulator);
     build_options.addOption(bool, "peers", peers);
     build_options.addOption(bool, "zed_camera", zed_camera);
+    build_options.addOption(bool, "zed_x_nano", zed_x_nano);
     build_options.addOption(bool, "nn", nn);
     build_options.addOption(bool, "sim_realtime", sim_realtime);
     build_options.addOption(bool, "gui", gui);
     build_options.addOption(?[]const u8, "visualizer_host", visualizer_host);
     exe.root_module.addOptions("build_options", build_options);
-    if (zed_camera) {
+    if (v4l2_capture) {
         exe.root_module.link_libc = true;
         const v4l2_c = b.addTranslateC(.{
             .root_source_file = b.path("src/sensors/v4l2.h"),

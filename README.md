@@ -43,3 +43,21 @@ KERNEL=="hidraw*", ATTRS{idVendor}=="2b03", ATTRS{idProduct}=="f881", MODE="0666
 ```
 
 Build the Linux camera path with `zig build -Dzed-camera`.
+
+ZED X Nano is GMSL2 and Jetson-only. Install the Stereolabs ZED X Driver for the capture card and L4T version, then start `zed_x_daemon`. Capture uses two V4L2 Bayer nodes named `zedx` and `/dev/spsc_bmi0` for the IMU. Do not run the ZED SDK or leave `IMU_Daemon` as the SPSC consumer while this process owns the device.
+
+```
+KERNEL=="spsc_bmi*", MODE="0666"
+KERNEL=="video*", MODE="0666"
+```
+
+Build the Nano path with `zig build -Dzed-x-nano`. The first SPSC reads are logged as hex dumps so the provisional IMU packet layout can be confirmed on the robot.
+
+Jetson bring-up:
+
+```sh
+v4l2-ctl --list-devices
+v4l2-ctl -d /dev/video0 --set-fmt-video=width=1920,height=1200,pixelformat=BA10 --stream-mmap --stream-count=30
+v4l2-ctl -d /dev/video1 --set-fmt-video=width=1920,height=1200,pixelformat=BA10 --stream-mmap --stream-count=30
+ls -l /dev/spsc_bmi0 /sys/class/bmi_spsc
+```

@@ -28,6 +28,7 @@ pub const Visualize = visualizer.Visualize;
 const PollEvent = enum(u8) {
     imu,
     camera,
+    camera_right,
 };
 
 pub fn init(state: *State, allocator: std.mem.Allocator, io: std.Io) !void {
@@ -60,8 +61,10 @@ fn initIoUring(state: *State) !void {
     state.io_uring = try linux.IoUring.init(8, 0);
     errdefer state.io_uring.deinit();
     state.camera_poll_armed = false;
+    state.camera_right_poll_armed = false;
     state.imu_poll_armed = false;
     try rearmPoll(state, .camera);
+    if (sensors.cameraRightFd(state) != null) try rearmPoll(state, .camera_right);
     if (sensors.imuFd(state) != null) try rearmPoll(state, .imu);
 }
 
@@ -73,6 +76,7 @@ fn waitPoll(state: *State) !PollEvent {
     const event = std.meta.intToEnum(PollEvent, tag) catch return error.UnknownPollEvent;
     switch (event) {
         .camera => state.camera_poll_armed = false,
+        .camera_right => state.camera_right_poll_armed = false,
         .imu => state.imu_poll_armed = false,
     }
     const revents: u32 = @intCast(cqe.res);
@@ -83,10 +87,12 @@ fn waitPoll(state: *State) !PollEvent {
 fn rearmPoll(state: *State, event: PollEvent) !void {
     const fd = switch (event) {
         .camera => try sensors.cameraFd(state),
+        .camera_right => sensors.cameraRightFd(state) orelse return error.CameraNotConfigured,
         .imu => sensors.imuFd(state) orelse return error.ImuNotConfigured,
     };
     const armed = switch (event) {
         .camera => &state.camera_poll_armed,
+        .camera_right => &state.camera_right_poll_armed,
         .imu => &state.imu_poll_armed,
     };
     if (armed.*) return error.AlreadyArmed;
@@ -107,7 +113,14 @@ fn waitForLinuxTick(state: *State) !void {
                     try sensors.acquireImu(state);
                     try rearmPoll(state, .imu);
                 },
-                .camera => {
+                .camera, .camera_right => |eye| {
+                    if (sensors.cameraRightFd(state) != null) {
+                        try sensors.acquireCameraEye(state, eye == .camera_right);
+                        try rearmPoll(state, eye);
+                        if (!sensors.nanoPairReady()) continue;
+                        sensors.finishNanoPair();
+                        return;
+                    }
                     const have_frame = try sensors.acquireCamera(state);
                     try rearmPoll(state, .camera);
                     if (!have_frame) continue;
