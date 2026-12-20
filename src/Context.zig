@@ -16,6 +16,50 @@ pub const thruster_count = 8;
 pub const max_objects = 64;
 
 
+pub const mission_hz: usize = 30;
+pub const imu_hz: usize = 400;
+pub const imu_samples_per_tick = (imu_hz + mission_hz - 1 ) / mission_hz;
+pub const imu_buffer_ticks : usize = 3;
+pub const imu_buffer_capacity = imu_samples_per_tick * imu_buffer_ticks;
+
+
+pub const ImuSample = struct {
+    /// Body frame, m/s^2, gravity included.
+    linear_acceleration: Vector3,
+    /// Body frame, rad/s.
+    angular_velocity: Vector3,
+    /// Only present if the IMU fuses orientation onboard.
+    orientation: ?Vector4,
+    magnetic_field: ?Vector3,
+    temperature_c: f32,
+    timestamp_ns: u64,
+};
+pub const ImuNoise = struct {
+    accel_noise_density: f64,
+    accel_random_walk: f64,
+    gyro_noise_density: f64,
+    gyro_random_walk: f64,
+};
+
+pub const ImuBuffer = struct{
+    items: [imu_buffer_capacity]ImuSample = undefined,
+    len: usize = 0,
+
+    pub fn append(self: *ImuBuffer, sample: ImuSample) !void{
+        if(self.len == self.items.len)
+            return error.ImuBuferFull;
+        self.items[self.len] = sample;
+        self.len += 1;
+    }
+    pub fn measurements(self: *const ImuBuffer )[]const ImuSample{
+        return self.items[0..self.len];
+    }
+    pub fn reset(self: *ImuBuffer) void{
+        self.len = 0;
+    }
+};
+
+
 pub const  ControlVariables = 3 + 3 + 3 + 3; //  Positions xyz, Rotations rpy, velocities dxdydz, angular velocities drdpdy
 
 pub const Object = struct {
@@ -81,23 +125,7 @@ pub const DepthFrame = struct {
     timestamp_ns: u64,
     sequence: u32,
 };
-pub const ImuSample = struct {
-    /// Body frame, m/s^2, gravity included.
-    linear_acceleration: Vector3,
-    /// Body frame, rad/s.
-    angular_velocity: Vector3,
-    /// Only present if the IMU fuses orientation onboard.
-    orientation: ?Vector4,
-    magnetic_field: ?Vector3,
-    temperature_c: f32,
-    timestamp_ns: u64,
-};
-pub const ImuNoise = struct {
-    accel_noise_density: f64,
-    accel_random_walk: f64,
-    gyro_noise_density: f64,
-    gyro_random_walk: f64,
-};
+
 
 pub const PlatformType =  enum(u8){
     Linux,
@@ -147,6 +175,9 @@ pub const SensorSimulatedData =  struct{
     pressure_depth: f64 = 0,
     pressure_depth_ok: bool = false,
     ground_truth: GroundTruth = .{},
+    /// Last generated robot-sensor readings. Camera object slices point into `detections`.
+    samples: []runtime.SensorSample = &.{},
+    detections: []runtime.Detection = &.{},
 };
 
 pub const PlatformData = union(PlatformType){
@@ -163,6 +194,9 @@ pub const SensorContext = struct {
 
 
     platform_data: PlatformData,
+
+
+    imu_buffer: ImuBuffer = .{},
     /// Latest RGB view; on Linux this may alias a mapped V4L2 buffer (see V4l2Data.held_index).
     rgb: ImageFrame = .{
         .data = &.{},
@@ -436,7 +470,6 @@ pub const SimulationWorldContext = struct {
     robot_spawn_pose: ?runtime.Pose = null,
     thruster_len: u8,
     sensor_len: u8,
-    routing: runtime.Routing,
     forces: []const runtime.Force = &.{ .gravity, .hydrodynamics, .thrusters },
     //OLD SCENES DATA LAYOUT
         
@@ -449,12 +482,6 @@ pub const SimulationWorldContext = struct {
     body_ids: []c_int = &.{},
     states: []runtime.BodyState = &.{},
     contacts: std.ArrayList(runtime.Contact) = .empty,
-
-    // SIMULATED SENSOR DATA
-    samples: []runtime.SensorSample = &.{},
-    detections: []runtime.Detection = &.{},
-    /// The detection slice is valid until the next step, reset, or deinit.
-    observation: runtime.Observation = .{},
 
     wrenches: []runtime.Wrench,
     hulls: [runtime.max_hulls]@import("simulator/Hydrodynamics.zig").Hull = @splat(.{}),
