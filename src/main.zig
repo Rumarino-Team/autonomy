@@ -1,5 +1,5 @@
 const std = @import("std");
-const runtime = @import("runtimev2.zig");
+const runtime = @import("runtime.zig");
 const missions = @import("runtime_missions.zig");
 const Configuration = @import("Context.zig").Configuration;
 
@@ -161,4 +161,5 @@ test {
     std.testing.refAllDecls(
         @import("runtime_missions.zig"),
     );
+    _ = @import("perception/vio.zig");
 }

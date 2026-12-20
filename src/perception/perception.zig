@@ -1,6 +1,9 @@
 const context = @import("../Context.zig");
 const State = context.State;
 const SimulationWorld = @import("../simulator/SimulationWorld.zig");
+const vio = @import("vio.zig");
+
+var vio_state: vio.VioState = .{};
 
 pub fn CalculateDepth(state: *State) void {
     _ = state;
@@ -16,7 +19,32 @@ pub fn CalculateDepth(state: *State) void {
 }
 
 pub fn CalculateVIO(state: *State) void {
-    _ = state;
+    const convention: vio.AccelConvention = switch (context.Configuration.platform) {
+        .Simulation => .simulation,
+        .Linux => .hardware,
+    };
+    const estimate = vio.update(
+        &vio_state,
+        state.sensor.rgb,
+        state.sensor.imu,
+        state.sensor.imu_ok,
+        convention,
+        state.perception.delta_time,
+    );
+    const perception = &state.perception;
+    perception.delta_time = estimate.dt;
+    perception.estimated_position = estimate.position;
+    perception.estimated_attitude = estimate.attitude;
+    perception.estimated_velocity = estimate.velocity;
+    perception.estimated_angular_velocity = estimate.angular_velocity;
+    perception.estimated_acceleration = estimate.acceleration;
+    perception.position_ok = @splat(estimate.position_ok);
+    perception.attitude_ok = @splat(estimate.attitude_ok);
+    if (estimate.width != 0) perception.image_width = estimate.width;
+    if (estimate.height != 0) perception.image_height = estimate.height;
+    if (state.sensor.platform_data == .Simulation) {
+        perception.estimated_depth = state.sensor.platform_data.Simulation.pressure_depth;
+    }
 }
 
 pub fn RunYoloDetection(state: *State) void {

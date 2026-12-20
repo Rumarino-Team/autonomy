@@ -173,6 +173,16 @@ pub const SensorContext = struct {
         .timestamp_ns = 0,
         .sequence = 0,
     },
+    /// Latest IMU sample. Simulation fills this each tick; Linux stays `imu_ok = false` until a driver exists.
+    imu: ImuSample = .{
+        .linear_acceleration = @splat(0),
+        .angular_velocity = @splat(0),
+        .orientation = null,
+        .magnetic_field = null,
+        .temperature_c = 0,
+        .timestamp_ns = 0,
+    },
+    imu_ok: bool = false,
 };
 
 pub const VisualizerContext = struct {

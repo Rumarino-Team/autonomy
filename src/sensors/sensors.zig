@@ -392,9 +392,27 @@ pub fn deinit(state: *State) void {
     }
 }
 
+fn publishSimulationImu(sensor: *context.SensorContext, sim: *const context.SensorSimulatedData) void {
+    sensor.imu = .{
+        .linear_acceleration = sim.accel,
+        .angular_velocity = sim.gyro,
+        .orientation = sim.imu_quat,
+        .magnetic_field = null,
+        .temperature_c = 0,
+        .timestamp_ns = sim.timestamp_ns,
+    };
+    sensor.imu_ok = true;
+}
+
 pub fn ReceiveSensor(state: *State) !void {
     switch (state.sensor.platform_data) {
-        .Linux => |*v4l2| try captureV4l2Frame(&state.sensor, v4l2),
-        .Simulation => |*sim| try captureSimulation(sim, &state.simulator),
+        .Linux => |*v4l2| {
+            try captureV4l2Frame(&state.sensor, v4l2);
+            state.sensor.imu_ok = false;
+        },
+        .Simulation => |*sim| {
+            try captureSimulation(sim, &state.simulator);
+            publishSimulationImu(&state.sensor, sim);
+        },
     }
 }

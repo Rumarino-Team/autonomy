@@ -1,5 +1,5 @@
 const std = @import("std");
-const runtime = @import("runtimev2");
+const runtime = @import("runtime");
 const build = @import("build_options");
 
 test "headless RoboSub runtime updates the camera and controller" {

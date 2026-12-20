@@ -150,25 +150,25 @@ pub fn build(b: *std.Build) !void {
     const run_protocol_tests = b.addRunArtifact(protocol_tests);
     test_step.dependOn(&run_protocol_tests.step);
 
-    const runtimev2_module = b.createModule(.{
-        .root_source_file = b.path("src/runtimev2.zig"),
+    const runtime_module = b.createModule(.{
+        .root_source_file = b.path("src/runtime.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
     });
-    runtimev2_module.addOptions("build_options", build_options);
-    runtimev2_module.addIncludePath(b.path("include"));
-    if (exe.root_module.import_table.get("v4l2_c")) |v4l2_module| runtimev2_module.addImport("v4l2_c", v4l2_module);
+    runtime_module.addOptions("build_options", build_options);
+    runtime_module.addIncludePath(b.path("include"));
+    if (exe.root_module.import_table.get("v4l2_c")) |v4l2_module| runtime_module.addImport("v4l2_c", v4l2_module);
     if (simulator) {
         if (exe.root_module.import_table.get("mujoco_c")) |mujoco_module| {
-            runtimev2_module.addImport("mujoco_c", mujoco_module);
+            runtime_module.addImport("mujoco_c", mujoco_module);
             for (exe.root_module.link_objects.items) |object| {
-                if (object == .static_path) try runtimev2_module.link_objects.append(b.allocator, object);
+                if (object == .static_path) try runtime_module.link_objects.append(b.allocator, object);
             }
-            for (exe.root_module.rpaths.items) |path| try runtimev2_module.rpaths.append(b.allocator, path);
+            for (exe.root_module.rpaths.items) |path| try runtime_module.rpaths.append(b.allocator, path);
         }
-        runtimev2_module.addImport("raylib", raylib);
-        runtimev2_module.linkLibrary(raylib_artifact);
+        runtime_module.addImport("raylib", raylib);
+        runtime_module.linkLibrary(raylib_artifact);
     }
     const runtimev2_test_mod = b.createModule(.{
         .root_source_file = b.path("tests/runtimev2_test.zig"),
@@ -176,8 +176,8 @@ pub fn build(b: *std.Build) !void {
         .optimize = optimize,
         .link_libc = true,
     });
-    runtimev2_test_mod.addImport("runtimev2", runtimev2_module);
-    runtimev2_test_mod.addImport("build_options", runtimev2_module.import_table.get("build_options").?);
+    runtimev2_test_mod.addImport("runtime", runtime_module);
+    runtimev2_test_mod.addImport("build_options", runtime_module.import_table.get("build_options").?);
     const runtimev2_tests = b.addTest(.{ .root_module = runtimev2_test_mod });
     if (mujoco_build_step) |step| runtimev2_tests.step.dependOn(step);
     const run_runtimev2_tests = b.addRunArtifact(runtimev2_tests);

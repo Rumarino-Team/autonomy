@@ -1,6 +1,6 @@
 const std = @import("std");
 const math = @import("math.zig");
-const runtime = @import("runtimev2.zig");
+const runtime = @import("runtime.zig");
 const C = @import("Context.zig");
 const State = C.State;
 
@@ -234,6 +234,13 @@ pub fn cocoMission(state: *State) !void {
     const bottle = try find(state, coco_bottle);
     state.mission.setStep("circle_bottle");
     try circle(state, bottle);
+}
+
+pub fn trackMission(state: *State) !void{
+    state.mission.setStep("find person");
+    const person = try find(state,coco_person);
+    state.mission.setStep("Move to person");
+    try moveTo(state, person);
 }
 
 pub fn robosubMission(state: *State) !void {
