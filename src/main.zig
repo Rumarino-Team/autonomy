@@ -1,85 +1,166 @@
 const std = @import("std");
-const MissionContext = @import("MissionContext.zig");
+const runtime = @import("runtime.zig");
+const missions = @import("mission/runtime_missions.zig");
+const Configuration = @import("Context.zig").Configuration;
 
 const simulator_enabled = @import("build_options").simulator;
+const Io = std.Io;
 
-test {
-    std.testing.refAllDecls(@import("BodyControl.zig"));
-    std.testing.refAllDecls(@import("Serial.zig"));
-    std.testing.refAllDecls(MissionContext);
+const Timer = struct {
+    start_ns: i96,
+    budget_ns: i96,
+
+    pub fn init(io: Io, budget_ns: i96) Timer {
+        return .{
+            .start_ns = now(io),
+            .budget_ns = budget_ns,
+        };
+    }
+
+    pub fn now(io: Io) i96 {
+        return Io.Clock.awake.now(io).toNanoseconds();
+    }
+
+    pub fn elapsed(self: Timer, io: Io) i96 {
+        return now(io) - self.start_ns;
+    }
+
+    pub fn expired(self: Timer, io: Io) bool {
+        return self.elapsed(io) >= self.budget_ns;
+    }
+
+    pub fn deadline(self: Timer) i96 {
+        return self.start_ns + self.budget_ns;
+    }
+};
+
+/// Wall-clock pacing in `SimulationWorldTick`. Default is off (run physics as fast as the CPU allows).
+fn applySimulationPacing(state: *runtime.State, init: std.process.Init) void {
+    var realtime = Configuration.sim_realtime;
+    var args = std.process.Args.Iterator.init(init.minimal.args);
+    _ = args.skip();
+    while (args.next()) |arg| {
+        if (std.mem.eql(u8, arg, "--realtime")) realtime = true;
+        if (std.mem.eql(u8, arg, "--no-realtime") or std.mem.eql(u8, arg, "--fast")) realtime = false;
+    }
+    state.simulator.realtime = realtime;
+    std.log.info("simulation pacing: {s}", .{
+        if (realtime) "realtime" else "max speed",
+    });
 }
 
 pub fn main(init: std.process.Init) !void {
-    const process_allocator = init.arena.allocator();
-    const args = try init.minimal.args.toSlice(process_allocator);
-    var windowed = simulator_enabled;
-    for (args[1..]) |arg| {
-        if (std.mem.eql(u8, arg, "--headless") and simulator_enabled) {
-            windowed = false;
-        } else {
-            std.log.err("unknown argument: {s}", .{arg});
-            return error.UnknownArgument;
-        }
+    if (!simulator_enabled) {
+        std.log.err(
+            "the runtime simulator requires -Dsimulator",
+            .{},
+        );
+        return error.SimulatorNotBuilt;
     }
-    var context: MissionContext = undefined;
-    try context.initProcess(process_allocator, init.io, windowed);
-    defer context.deinitProcess();
-    const telemetry = context.telemetry;
 
-    // Reuse mission storage across restarts without resetting the process arena.
-    var mission_arena = std.heap.ArenaAllocator.init(process_allocator);
-    defer mission_arena.deinit();
-    var run_mission = true;
-    while (true) {
-        if (run_mission) {
-            run_mission = false;
-            defer _ = mission_arena.reset(.retain_capacity);
-            runMission(mission_arena.allocator(), &context) catch |err| switch (@as(anyerror, err)) {
-                error.WindowClosed => return,
-                error.MissionRestart => run_mission = true,
-                error.MissionStopped => telemetry.result = .stopped,
-                else => {
-                    telemetry.result = .failed;
-                    telemetry.report(err);
-                },
-            };
-        } else {
-            context.serviceWithoutFrame() catch |err| switch (@as(anyerror, err)) {
-                error.WindowClosed => return,
-                error.MissionRestart => run_mission = true,
-                error.MissionStopped => telemetry.result = .stopped,
-                else => return err,
-            };
-            if (!run_mission) try std.Io.sleep(init.io, .fromMilliseconds(10), .awake);
-        }
-    }
+    try run(init);
 }
 
-fn runMission(allocator: std.mem.Allocator, context: *MissionContext) !void {
-    const telemetry = context.telemetry;
-    std.Io.random(context.io, std.mem.asBytes(&telemetry.run_id));
-    telemetry.run_id |= 1;
-    telemetry.state = .starting;
-    telemetry.result = .none;
-    telemetry.last_error = .{};
-    telemetry.clearCommands();
-    defer {
-        context.telemetry_frame = std.mem.zeroes(@TypeOf(context.telemetry_frame));
-        telemetry.state = .idle;
-        telemetry.clearCommands();
-    }
-    try context.init(allocator);
-    defer context.deinit();
+pub fn parallel_fuzzing(init: std.process.Init) !void {
+    const worker_count = 8;
+    const budget_ns = 10 * std.time.ns_per_s;
 
-    try context.yieldUntilNextFrameAndUpdate();
-    context.target_position = context.frame.camera_pose.pos;
-    telemetry.state = .running;
-    switch (context.config.mission_id) {
-        .prequalify_coco => try @import("missions.zig").cocoMission(context),
-        .prequalify_robosub => try @import("missions.zig").robosubMission(context),
-        .teleop => try @import("missions.zig").teleopMission(context),
-        .mission_control => try @import("missions.zig").missionControl(context),
-        .thruster_control => try @import("missions.zig").thrusterControl(context),
+    var pool: Io.Threaded = .init(init.gpa, .{
+        .async_limit = .limited(worker_count),
+        .concurrent_limit = .limited(worker_count),
+    });
+    defer pool.deinit();
+    const io = pool.io();
+    var group: Io.Group = .init;
+    defer group.cancel(io);
+    for (0..worker_count) |id| {
+        try group.concurrent(io, fuzzWorker, .{
+            io,
+            id,
+            @as(i96, budget_ns),
+        });
     }
-    telemetry.result = .completed;
+    // Main thread also executes a mission.
+    fuzzWorker(io, worker_count, budget_ns);
+    //TODO: Currently this doesnt work. If we enable multiple threads with the ir own opengl
+    // content if we set rendering to trut it will probably crash. We need to figure a way to 
+    //  chare the rendering context between  multiple threads.
+
+    //For now I would just not activate it  since I don't event know if I want to keep the raylib context
+    // I think I want to work directly with vulkan and the window manager instead.
+
+    try group.await(io);
+}
+
+fn fuzzWorker(
+    io: Io,
+    id: usize,
+    budget_ns: i96,
+) void {
+    var arena = std.heap.ArenaAllocator.init(
+        std.heap.page_allocator,
+    );
+    defer arena.deinit();
+
+    const allocator = arena.allocator();
+
+    const state = allocator.create(runtime.State) catch |err| {
+        std.log.err("Mission {d}: {s}", .{ id, @errorName(err) });
+        return;
+    };
+    defer runtime.deinit(state);
+
+    runtime.init(state, allocator, io) catch |err| {
+        std.log.err("Mission {d}: {s}", .{ id, @errorName(err) });
+        return;
+    };
+    state.simulator.realtime = false;
+
+    const timer = Timer.init(io, budget_ns);
+    state.mission.deadline_ns = timer.deadline();
+
+    defer {
+        state.mission.deadline_ns = 0;
+        std.log.info(
+            "Mission {d}: elapsed {d:.3} s",
+            .{ id, @as(f64, @floatFromInt(timer.elapsed(io))) / 1e9 },
+        );
+    }
+
+    missions.robosubMission(state) catch |err| {
+        std.log.err("Mission {d}: {s}", .{ id, @errorName(err) });
+    };
+}
+
+fn run(init: std.process.Init) !void {
+    // Raylib/GLFW window creation is not thread-safe, so the GUI path stays single-mission.
+    if (comptime Configuration.parallel_missions_fuzz and !Configuration.visualizer) {
+        return parallel_fuzzing(init);
+    }
+
+    const allocator = init.arena.allocator();
+
+    const state = try allocator.create(runtime.State);
+    try runtime.init(state, allocator, init.io);
+    defer runtime.deinit(state);
+    applySimulationPacing(state, init);
+
+    std.log.info(
+        "runtime robosub: hydrus in robosub_course",
+        .{},
+    );
+
+    missions.robosubMission(state) catch |err| switch (err) {
+        error.VisualizerClosed => {
+            std.log.info("visualizer closed", .{});
+        },
+        else => return err,
+    };
+}
+
+test {
+    std.testing.refAllDecls(
+        @import("mission/runtime_missions.zig"),
+    );
+    _ = @import("perception/vio.zig");
 }

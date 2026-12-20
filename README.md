@@ -8,54 +8,56 @@ sudo apt install build-essential cmake pkg-config python3 \
   libxinerama-dev libxrandr-dev libxi-dev
 ```
 
-## Hardware (Jetson + Proteus)
-
-**On the vehicle** (ZED SDK under `/usr/local/zed`, CUDA under `/usr/local/cuda`):
-
-```sh
-zig build -Dzed -Dzed-prefix=/usr/local/zed -Dcuda-prefix=/usr/local/cuda
-./zig-out/bin/src_3
-```
-
-Use the **Proteus** profile, serial port, and `libauv_proteus_hwd.so` paths from the viewer (UDP control **8080**, telemetry **5600**). Set **telemetry** on the Jetson to your ground-station IP `:5600` when the viewer is not on the same host.
-
-**On a ground station** (telemetry )
-
-```sh
-zig build viewer
-./zig-out/bin/viewer --video none --teleop-host JETSON_IP
-```
-
-With ZED RTP from the vehicle:
-
-```sh
-./zig-out/bin/viewer --video 127.0.0.1:5610 --teleop-host JETSON_IP
-```
-
-```sh
-zig build test
-```
-
-
-## MuJoCo + embedded visualizer
+## Simulation (MuJoCo)
 
 ```sh
 git submodule update --init vendor/mujoco
-zig build -Dsimulator
-zig build run -Dsimulator
-zig build run -Dsimulator -- --headless
-zig build test -Dsimulator
+zig build -Dsimulator                                          # build headless
+zig build run -Dsimulator                                      # headless, max speed
+zig build run -Dsimulator -- --realtime                        # match wall clock
+zig build run -Dsimulator -Doptimize=ReleaseFast               # faster headless
+zig build run -Dsimulator -Dgui                                # GUI, max speed
+zig build run -Dsimulator -Dgui -Doptimize=ReleaseFast -- --fast  # fastest GUI
 ```
 
+The visualizer is built into the runtime. The GUI reads and writes `State` directly, and closing the window ends the mission.
 
-
-
-## Stonefish (Legacy Simulator)
-
-Run from the **repo root**.
+Each `-Dsimulator` build re-runs MuJoCo's CMake configure (about 1 s). Once the dependencies are downloaded, you can make that step much faster:
 
 ```sh
-git submodule update --init vendor/stonefish
-zig build -Dstonefish
-./zig-out/bin/src_3
+cmake -S vendor/mujoco -B vendor/mujoco/build -DFETCHCONTENT_FULLY_DISCONNECTED=ON
+```
+
+## Hardware (Jetson + Proteus)
+
+```sh
+TODO: STILL IN DEVELOPMENT
+```
+
+ZED 2i capture uses V4L2 for video and hidraw for the MCU IMU. Install a udev rule so the process can open the HID device, for example:
+
+```
+KERNEL=="hidraw*", ATTRS{idVendor}=="2b03", ATTRS{idProduct}=="f681", MODE="0666"
+KERNEL=="hidraw*", ATTRS{idVendor}=="2b03", ATTRS{idProduct}=="f781", MODE="0666"
+KERNEL=="hidraw*", ATTRS{idVendor}=="2b03", ATTRS{idProduct}=="f881", MODE="0666"
+```
+
+Build the Linux camera path with `zig build -Dzed-camera`.
+
+ZED X Nano is GMSL2 and Jetson-only. Install the Stereolabs ZED X Driver for the capture card and L4T version, then start `zed_x_daemon`. Capture uses two V4L2 Bayer nodes named `zedx` and `/dev/spsc_bmi0` for the IMU. Do not run the ZED SDK or leave `IMU_Daemon` as the SPSC consumer while this process owns the device.
+
+```
+KERNEL=="spsc_bmi*", MODE="0666"
+KERNEL=="video*", MODE="0666"
+```
+
+Build the Nano path with `zig build -Dzed-x-nano`. The first SPSC reads are logged as hex dumps so the provisional IMU packet layout can be confirmed on the robot.
+
+Jetson bring-up:
+
+```sh
+v4l2-ctl --list-devices
+v4l2-ctl -d /dev/video0 --set-fmt-video=width=1920,height=1200,pixelformat=BA10 --stream-mmap --stream-count=30
+v4l2-ctl -d /dev/video1 --set-fmt-video=width=1920,height=1200,pixelformat=BA10 --stream-mmap --stream-count=30
+ls -l /dev/spsc_bmi0 /sys/class/bmi_spsc
 ```
