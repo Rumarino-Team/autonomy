@@ -1,7 +1,7 @@
 const std = @import("std");
-const math = @import("math.zig");
-const runtime = @import("runtime.zig");
-const C = @import("Context.zig");
+const math = @import("../math.zig");
+const runtime = @import("../runtime.zig");
+const C = @import("../Context.zig");
 const State = C.State;
 
 /// Object class ids match [include/object_classes.h](include/object_classes.h).
@@ -110,6 +110,7 @@ fn hold(state: *State) !void {
         const goal = state.mission.goals[0];
         state.control.target_position = goal.position;
         state.control.target_orientation = goal.look_at;
+        try runtime.waitForTick(state);
         try runtime.tick(state);
         if (@reduce(.And, state.perception.position_ok) and
             math.length3f(goal.position - state.perception.estimated_position) <= state.control.goal_dist_threshold)
@@ -131,6 +132,7 @@ pub fn find(state: *State, cls: u8) !*const C.Object {
             if (object.cls == cls) return object;
             seen += 1;
         }
+        try runtime.waitForTick(state);
         try runtime.tick(state);
     }
 }
@@ -174,6 +176,7 @@ pub fn teleopMission(state: *State) !void {
         // There is no computation in here because the idea is to have the 
         // receiveCommands function to get the instructions through an external 
         //  computer.
+        try runtime.waitForTick(state);
         try runtime.tick(state);
     }
 }
@@ -183,6 +186,7 @@ pub fn ThrusterControl(state: *State) !void {
     const io = state.simulator.io;
     while (true) {
         try runtime.checkMissionDeadline(state, io);
+        try runtime.waitForTick(state);
         try runtime.tick(state);
     }
 }
@@ -192,6 +196,7 @@ pub fn missionControl(state: *State) !void {
     while (true) {
         try runtime.checkMissionDeadline(state, io);
         state.mission.setStep("waiting_for_mission_command");
+        try runtime.waitForTick(state);
         try runtime.tick(state);
         if (!state.mission.request.pending) continue;
         const command = state.mission.request;

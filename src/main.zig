@@ -1,6 +1,6 @@
 const std = @import("std");
 const runtime = @import("runtime.zig");
-const missions = @import("runtime_missions.zig");
+const missions = @import("mission/runtime_missions.zig");
 const Configuration = @import("Context.zig").Configuration;
 
 const simulator_enabled = @import("build_options").simulator;
@@ -37,7 +37,7 @@ const Timer = struct {
 /// Wall-clock pacing in `SimulationWorldTick`. Default is off (run physics as fast as the CPU allows).
 fn applySimulationPacing(state: *runtime.State, init: std.process.Init) void {
     var realtime = Configuration.sim_realtime;
-    var args = init.minimal.args.iterator();
+    var args = std.process.Args.Iterator.init(init.minimal.args);
     _ = args.skip();
     while (args.next()) |arg| {
         if (std.mem.eql(u8, arg, "--realtime")) realtime = true;
@@ -62,7 +62,7 @@ pub fn main(init: std.process.Init) !void {
 }
 
 pub fn parallel_fuzzing(init: std.process.Init) !void {
-    const worker_count = 3;
+    const worker_count = 8;
     const budget_ns = 10 * std.time.ns_per_s;
 
     var pool: Io.Threaded = .init(init.gpa, .{
@@ -122,8 +122,8 @@ fn fuzzWorker(
     defer {
         state.mission.deadline_ns = 0;
         std.log.info(
-            "Mission {d}: elapsed {d} ns",
-            .{ id, timer.elapsed(io) },
+            "Mission {d}: elapsed {d:.3} s",
+            .{ id, @as(f64, @floatFromInt(timer.elapsed(io))) / 1e9 },
         );
     }
 
@@ -133,7 +133,8 @@ fn fuzzWorker(
 }
 
 fn run(init: std.process.Init) !void {
-    if (comptime Configuration.parallel_missions_fuzz) {
+    // Raylib/GLFW window creation is not thread-safe, so the GUI path stays single-mission.
+    if (comptime Configuration.parallel_missions_fuzz and !Configuration.visualizer) {
         return parallel_fuzzing(init);
     }
 
@@ -159,7 +160,7 @@ fn run(init: std.process.Init) !void {
 
 test {
     std.testing.refAllDecls(
-        @import("runtime_missions.zig"),
+        @import("mission/runtime_missions.zig"),
     );
     _ = @import("perception/vio.zig");
 }

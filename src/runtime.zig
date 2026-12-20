@@ -47,9 +47,13 @@ pub fn checkMissionDeadline(state: *State, io: std.Io) !void {
     if (now >= deadline_ns) return error.DeadlineExceeded;
 }
 
-pub fn tick(state: *State) !void {
+
+pub fn waitForTick(state: *State) !void{
     try SimulationWorldTick(state);
     try ReceiveSensor(state);
+}
+
+pub fn tick(state: *State) !void {
     try Perception(state);
     try LocalPlanning(state);
     try control(state);

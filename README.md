@@ -8,17 +8,16 @@ sudo apt install build-essential cmake pkg-config python3 \
   libxinerama-dev libxrandr-dev libxi-dev
 ```
 
-
 ## Simulation (MuJoCo)
 
 ```sh
 git submodule update --init vendor/mujoco
-zig build -Dsimulator
-zig build run -Dsimulator                          # headless, max speed (no wall-clock wait)
-zig build run -Dsimulator -- --realtime            # sleep each tick to match sim clock
-zig build run -Dsimulator -Doptimize=ReleaseFast   # faster physics + missions
-zig build run -Dsimulator -Dgui                    # embedded raylib window (still max speed unless --realtime)
-zig build run -Dsimulator -- --visualizer HOST     # UDP telemetry/commands to HOST
+zig build -Dsimulator                                          # build headless
+zig build run -Dsimulator                                      # headless, max speed
+zig build run -Dsimulator -- --realtime                        # match wall clock
+zig build run -Dsimulator -Doptimize=ReleaseFast               # faster headless
+zig build run -Dsimulator -Dgui                                # GUI, max speed
+zig build run -Dsimulator -Dgui -Doptimize=ReleaseFast -- --fast  # fastest GUI
 ```
 
 The visualizer is built into the runtime. The GUI reads and writes `State` directly, and closing the window ends the mission.
@@ -32,19 +31,5 @@ cmake -S vendor/mujoco -B vendor/mujoco/build -DFETCHCONTENT_FULLY_DISCONNECTED=
 ## Hardware (Jetson + Proteus)
 
 ```sh
-zig build -Dzed-camera   # ZED 2i V4L2 capture (no ZED SDK)
-zig build -Dnn           # tinygrad-exported yolo.c / stereo.c
-zig build proteus        # ATmega328P thruster firmware -> zig-out/bin/proteus.{elf,hex}
-```
-
-On `Linux`, `MicroController` sends `ThrusterCommand` packets to the Proteus firmware over serial (`serial_device`, `serial_baud`). The packet layout is in `src/microcontroller/protocol.zig`, which is shared by the host and the firmware (`src/arduino/sketches/Proteus/Proteus.zig`). Firmware exists only for `proteus`.
-
-## Networking
-
-When `visualizer_host` is set, the runtime binds UDP port 7101 and sends `Telemetry` to the visualizer on port 7111. It accepts `ControlCommand` and `MissionCommand` packets back. Each packet is `[kind][payload, little-endian][CRC32]`.
-
-## Tests
-
-```sh
-zig build test -Dsimulator
+TODO: STILL IN DEVELOPMENT
 ```
