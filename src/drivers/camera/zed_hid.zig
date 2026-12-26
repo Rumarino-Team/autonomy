@@ -3,7 +3,7 @@
 //! Needs a hidraw udev rule for vendor 0x2b03 (MCU products 0xf681, 0xf781, 0xf881).
 const std = @import("std");
 const linux = std.os.linux;
-const context = @import("../Context.zig");
+const sensors = @import("sensors.zig");
 
 const vendor_id: u16 = 0x2b03;
 const mcu_product_ids = [_]u16{ 0xf681, 0xf781, 0xf881 };
@@ -41,7 +41,7 @@ pub const Device = struct {
     }
 
     /// Reads one HID report. Returns null when the IMU sample is marked invalid.
-    pub fn readImu(self: *Device) !?context.ImuSample {
+    pub fn readImu(self: *Device) !?sensors.ImuSample {
         var buf: [64]u8 = undefined;
         const n = std.posix.read(self.fd, &buf) catch |err| switch (err) {
             error.WouldBlock => return error.WouldBlock,

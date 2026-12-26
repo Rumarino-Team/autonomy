@@ -1,8 +1,18 @@
 const std = @import("std");
-const  context = @import("../Context.zig");
+const  context = @import("../../Context.zig");
 const State =context.State;
 const net = std.Io.net;
 const linux = std.os.linux;
+
+
+pub const NetworkingContext = struct {
+    io: std.Io = undefined,
+    socket: ?std.Io.net.Socket = null,
+    ip_address: std.Io.net.IpAddress = undefined,
+    received_packets: u32 = 0,
+    send_errors: u32 = 0,
+};
+
 
 const TelemetrySendData = struct {
     position: *const context.Vector3,
@@ -96,7 +106,7 @@ fn sendData(state : *const State) !void{
 
 pub const robot_port: u16 = 7101;
 pub const visualizer_port: u16 = 7111;
-pub fn NetworkingInit(state: *State, io: std.Io) !void {
+pub fn init(state: *State, io: std.Io) !void {
     const net_ctx = &state.networking;
     net_ctx.io = io;
 

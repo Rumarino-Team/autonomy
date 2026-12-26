@@ -1,7 +1,7 @@
 const std = @import("std");
 const runtime = @import("runtime.zig");
 const missions = @import("mission/runtime_missions.zig");
-const Configuration = @import("Context.zig").Configuration;
+const Configuration = @import("../../Context.zig").Configuration;
 
 const simulator_enabled = @import("build_options").simulator;
 const Io = std.Io;

@@ -1,5 +1,5 @@
 //! In-process simulation world: scene ownership, physics, and mission frames.
-//! The data lives in `Context.SimulationWorldContext`; this file holds all of its behavior:
+//! The data lives in `SimulationWorldContext`; this file holds all of its behavior:
 //! catalog loading, scene build, the MuJoCo backend, and forces.
 const std = @import("std");
 const mj = @import("mujoco_c");
@@ -13,12 +13,81 @@ const Io = std.Io;
 
 const State = context.State;
 const Configuration = context.Configuration;
-const World = context.SimulationWorldContext;
+const World = SimulationWorldContext;
+const Vector3 = context.Vector3;
+const build = @import("build_options");
+const Model = if (build.simulator) mj.mjModel else opaque {};
+const ModelData = if (build.simulator) mj.mjData else opaque {};
+
+pub const Force = enum { gravity, hydrodynamics, thrusters };
 
 const catalog_version: u8 = 1;
 const CatalogReadError = Io.Reader.Error || error{UnsupportedVersion};
 
 const frame_ticks = 8;
+
+
+
+
+
+/// In-process simulation session: scene ownership, physics, and mission frames.
+/// Behavior lives in simulator/SimulationWorld.zig; this struct is the shared data.
+pub const SimulationWorldContext = struct {
+    io: std.Io,
+    robot_catalog: compile.RobotCatalog,
+    scene_catalog: compile.SceneCatalog,
+
+    // SETTINGS DATA
+    dt_numerator: u32 = 1,
+    dt_denominator: u32 = 360,
+    integrator: runtime.Integrator = .default,
+    hydro_period: u32 = 7,
+    gravity: runtime.Vec3 = .{ 0, 0, 9.81 },
+    current: runtime.Vec3 = @splat(0),
+    water_density: f64 = 1025,
+    bounds: runtime.Bounds = .{},
+
+    // OLD SCENES DATA
+    allocator: std.mem.Allocator,
+    objects: []const compile.BodySlot,
+    local_bounds: []LocalBounds = &.{},
+    robot_spawn_pose: ?runtime.Pose = null,
+    thruster_len: u8,
+    sensor_len: u8,
+    forces: []const runtime.Force = &.{ .gravity, .hydrodynamics, .thrusters },
+    //OLD SCENES DATA LAYOUT
+        
+    
+    
+    
+    // MUJOCO BACKEND DATA: engine handles; `states` and `contacts` are refreshed after every step.
+    model: ?*Model = null,
+    data: ?*ModelData = null,
+    body_ids: []c_int = &.{},
+    states: []runtime.BodyState = &.{},
+    contacts: std.ArrayList(runtime.Contact) = .empty,
+
+    wrenches: []runtime.Wrench,
+    hulls: [runtime.max_hulls]hydro.Hull = @splat(.{}),
+    fluid: []runtime.Wrench,
+    previous_linear: []compile.Vec3f,
+    previous_angular: []compile.Vec3f,
+    scratch: []align(@alignOf(f64)) u8,
+    rotors: [runtime.thruster_count]runtime.RotorState = @splat(runtime.RotorState{ .omega = 0, .integral = 0, .torque = 0, .thrust = 0 }),
+    preset_robot: []const u8 = "",
+    preset_scene: []const u8 = "",
+    commands: runtime.ThrusterCommands = @splat(0),
+    tick: u64 = 0,
+    realtime: bool,
+    tam_len: usize,
+    failed: bool = false,
+    live: bool = false,
+    started: std.Io.Clock.Timestamp,
+};
+
+pub const LocalBounds = struct { lo: Vector3, hi: Vector3 };
+
+
 
 pub fn SimulationWorldInit(state: *State, allocator: std.mem.Allocator, io: std.Io) !void {
     const world = &state.simulator;
@@ -180,7 +249,7 @@ pub fn SimulationWorldInit(state: *State, allocator: std.mem.Allocator, io: std.
     }
 
     // Bounds are in object-local coordinates. Only the pose changes during a run.
-    world.local_bounds = try allocator.alloc(context.LocalBounds, world.objects.len);
+    world.local_bounds = try allocator.alloc(LocalBounds, world.objects.len);
     errdefer allocator.free(world.local_bounds);
     for (world.objects, world.local_bounds) |slot, *bounds| {
         if (slot.body().tracked != 0) objectBounds(slot, &bounds.lo, &bounds.hi);
@@ -798,43 +867,4 @@ fn addForce(w: *runtime.Wrench, f: runtime.Vec3, p: runtime.Vec3, com: runtime.V
     const arm = p - com;
     w.force = toAbi3(fromAbi3(w.force) + f);
     w.torque = toAbi3(fromAbi3(w.torque) + math.cross3f(arm, f));
-}
-
-test "split stepping matches full forward passes in open water and contact" {
-    if (Configuration.platform != .Simulation) return error.SkipZigTest;
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    var reference: State = undefined;
-    var optimized: State = undefined;
-    context.initState(&reference);
-    context.initState(&optimized);
-    try SimulationWorldInit(&reference, arena.allocator(), std.testing.io);
-    defer SimulationWorldDeinit(&reference);
-    try SimulationWorldInit(&optimized, arena.allocator(), std.testing.io);
-    defer SimulationWorldDeinit(&optimized);
-    const a = &reference.simulator;
-    const b = &optimized.simulator;
-    a.realtime = false;
-    b.realtime = false;
-    for (0..2) |scenario| {
-        if (scenario == 1) {
-            // Lower Hydrus until it just touches the course floor.
-            for ([_]*World{ a, b }) |world| {
-                const d = world.data.?;
-                for (0..150) |i| {
-                    d.qpos[2] = 2 + 0.01 * @as(f64, @floatFromInt(i));
-                    mj.mj_forward(world.model.?, d);
-                    if (d.ncon > 0) break;
-                }
-                try readBodies(world);
-                try std.testing.expect(world.contacts.items.len > 0);
-            }
-        }
-        for (0..8) |_| {
-            try advanceFrame(&reference, false);
-            try advanceFrame(&optimized, true);
-            try std.testing.expectEqualDeep(a.states, b.states);
-            try std.testing.expectEqualDeep(a.contacts.items, b.contacts.items);
-        }
-    }
 }

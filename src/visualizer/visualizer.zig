@@ -8,9 +8,17 @@ const C = @import("../Context.zig");
 const math = @import("../math.zig");
 const abi = @import("../simulator/Abi.zig");
 const sim = if (simulator_enabled) @import("../simulator/SimulationWorld.zig") else struct {};
+const controller = @import("../autonomy/controller/controller.zig");
+const mission = @import("../autonomy/mission/missionv1.zig");
 const State = C.State;
 const Configuration = C.Configuration;
-const World = C.SimulationWorldContext;
+const World = if (simulator_enabled) sim.SimulationWorldContext else opaque {};
+
+pub const VisualizerContext = struct {
+    enabled: bool = false,
+    /// The visualizer's window state; opaque so raylib types stay out of Context.
+    gui: ?*anyopaque = null,
+};
 const runtime = abi.runtime;
 const compile = abi.compile;
 
@@ -79,17 +87,17 @@ const Gui = struct {
     orientation: math.Quaternionf = .{ 0, 0, 0, 1 },
     last_teleop: f64 = -1,
     mission_target_initialized: bool = false,
-    mission_kind: C.MissionKind = .point,
-    mission_maneuver: C.MissionManeuver = .move,
+    mission_kind: mission.MissionKind = .point,
+    mission_maneuver: mission.MissionManeuver = .move,
     mission_position: math.Vector3f = @splat(0),
     mission_look_direction: math.Vector3f = .{ 0, 1, 0 },
     mission_look_yaw: f32 = 0,
     mission_look_pitch: f32 = 0,
     mission_object_class: u8 = 0,
     command_mission: bool = false,
-    chosen_mission: C.MissionId = .teleop,
+    chosen_mission: mission.MissionId = .teleop,
     follow_mission: bool = true,
-    pending_mission: ?C.MissionId = null,
+    pending_mission: ?mission.MissionId = null,
     dropdown_open: bool = false,
     font_percent: u8 = default_font_percent,
     mission_sent: bool = false,
@@ -99,7 +107,7 @@ const Gui = struct {
     pid_drag: ?usize = null,
     direct_thruster_drag: ?usize = null,
     last_thruster_adjust: f64 = -1,
-    odometry: C.OdometryPid = .{
+    odometry: controller.OdometryPid = .{
         .rotation_gate = 0,
         .kp = @splat(0),
         .ki = @splat(0),
@@ -178,7 +186,7 @@ const Gui = struct {
             if (rl.checkCollisionPointRec(mouse, layout.fontButton(false))) self.font_percent = adjustFontPercent(self.font_percent, -5);
             if (rl.checkCollisionPointRec(mouse, layout.fontButton(true))) self.font_percent = adjustFontPercent(self.font_percent, 5);
             if (self.dropdown_open) {
-                const modes = @typeInfo(C.MissionId).@"enum".field_names;
+                const modes = @typeInfo(mission.MissionId).@"enum".field_names;
                 for (0..modes.len) |i| {
                     if (rl.checkCollisionPointRec(mouse, layout.dropdownOption(i))) {
                         self.chosen_mission = @fromBackingInt(@intCast(i));
@@ -223,7 +231,7 @@ const Gui = struct {
                 control.direct_controlled_translation = null;
                 self.translation = @splat(0);
             }
-            const next: C.MissionId = if (self.command_mission) .teleop else .mission_control;
+            const next: mission.MissionId = if (self.command_mission) .teleop else .mission_control;
             self.command_mission = next == .mission_control;
             self.chosen_mission = next;
             self.pending_mission = next;
@@ -512,7 +520,7 @@ const Gui = struct {
 };
 
 /// Rows of the TAM in use; the rest of `ControlContext.tam` is zero padding.
-fn thrusterCount(control: *const C.ControlContext) usize {
+fn thrusterCount(control: *const controller.ControlContext) usize {
     var count: usize = 0;
     for (control.tam, 0..) |row, i| {
         if (@reduce(.Or, row != @as(C.Vector6, @splat(0)))) count = i + 1;
@@ -520,7 +528,7 @@ fn thrusterCount(control: *const C.ControlContext) usize {
     return count;
 }
 
-fn readGain(odometry: C.OdometryPid, index: usize) f64 {
+fn readGain(odometry: controller.OdometryPid, index: usize) f64 {
     const values: [6]f64 = switch (index / 6) {
         0 => odometry.kp,
         1 => odometry.ki,
@@ -529,7 +537,7 @@ fn readGain(odometry: C.OdometryPid, index: usize) f64 {
     return values[index % 6];
 }
 
-fn writeGain(odometry: *C.OdometryPid, index: usize, value: f64) void {
+fn writeGain(odometry: *controller.OdometryPid, index: usize, value: f64) void {
     const slot = switch (index / 6) {
         0 => &odometry.kp,
         1 => &odometry.ki,
@@ -540,7 +548,7 @@ fn writeGain(odometry: *C.OdometryPid, index: usize, value: f64) void {
     slot.* = values;
 }
 
-fn gainsOf(odometry: C.OdometryPid) [18]f64 {
+fn gainsOf(odometry: controller.OdometryPid) [18]f64 {
     var out: [18]f64 = undefined;
     const kp: [6]f64 = odometry.kp;
     const ki: [6]f64 = odometry.ki;
@@ -1027,16 +1035,16 @@ pub const Data = struct {
     video_w: i32,
     video_h: i32,
     scene: rl.RenderTexture2D,
-    chosen_mission: C.MissionId,
-    active_mission: C.MissionId,
+    chosen_mission: mission.MissionId,
+    active_mission: mission.MissionId,
     dropdown_open: bool,
     mission_pending: bool,
     control_ready: bool,
     send_error: bool,
     command_mission: bool,
     direct_thrusters: bool,
-    mission_kind: C.MissionKind,
-    mission_maneuver: C.MissionManeuver,
+    mission_kind: mission.MissionKind,
+    mission_maneuver: mission.MissionManeuver,
     mission_position: [3]f64,
     mission_look: [3]f64,
     mission_class: u8,
@@ -1061,7 +1069,7 @@ pub const Data = struct {
     boxes: []const C.Object,
 };
 
-fn runtimeName(mission_id: C.MissionId) [:0]const u8 {
+fn runtimeName(mission_id: mission.MissionId) [:0]const u8 {
     return switch (mission_id) {
         .prequalify_coco => "Coco",
         .prequalify_robosub => "RoboSub PQ",
@@ -1147,8 +1155,8 @@ fn statePanel(d: Data, p: Rect) void {
         text(d.font, "Telemetry unavailable", p.x + 10, p.y + 40, 12, amber);
         return;
     }
-    var buf: [C.step_text_len + 1]u8 = undefined;
-    const n = @min(d.step.len, C.step_text_len);
+    var buf: [mission.step_text_len + 1]u8 = undefined;
+    const n = @min(d.step.len, mission.step_text_len);
     @memcpy(buf[0..n], d.step[0..n]);
     buf[n] = 0;
     text(d.font, "DEPTH", p.x + 10, p.y + 36, 10, muted);
@@ -1274,9 +1282,9 @@ fn dashboard(d: Data) void {
     text(d.font, if (d.live) rl.textFormat("Selected %s / %s   Requested %.2f", .{ groups[d.tune_selection / 6].ptr, axis_names[d.tune_selection % 6].ptr, d.requested[d.tune_selection] }) else "Requested gains unavailable", g.x + 12, footer_y, 10, white);
     text(d.font, if (d.live) rl.textFormat("Observed %.2f  |  receipt unconfirmed  |  Runtime: direct control", .{d.observed[d.tune_selection]}) else "Telemetry unavailable; tuning disabled", g.x + 12, footer_y + 18, 10, muted);
     if (d.dropdown_open) {
-        const modes = @typeInfo(C.MissionId).@"enum".field_names;
+        const modes = @typeInfo(mission.MissionId).@"enum".field_names;
         for (modes, 0..) |_, i| {
-            const mode: C.MissionId = @enumFromInt(i);
+            const mode: mission.MissionId = @enumFromInt(i);
             button(d.font, l.dropdownOption(i), runtimeName(mode), d.chosen_mission == mode);
         }
     }

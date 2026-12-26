@@ -1,9 +1,33 @@
 const builtin = @import("builtin");
 const std = @import("std");
-const context = @import("../Context.zig");
+const context = @import("../../Context.zig");
 const State = context.State;
 const Configuration = context.Configuration;
 const protocol = @import("protocol.zig");
+
+
+
+
+
+/// Serial link with the thruster microcontroller. `serial` is null when no device is configured.
+pub const MicroControllerContext = struct {
+    io: std.Io = undefined,
+    serial: ?SerialDriver = null,
+    tx_buffer: [ThrusterCommand.size]u8 = undefined,
+    /// Partial firmware reply, accumulated across ticks.
+    reply: [max_reply_size]u8 = undefined,
+    reply_len: u8 = 0,
+    /// Set once the firmware sends its ready packet after its startup delay.
+    ready: bool = false,
+    last_error: ?FirmwareError = null,
+    last_error_detail: u8 = 0,
+    sent_commands: u32 = 0,
+    /// Ticks whose command was skipped because the previous one was still being written.
+    skipped_commands: u32 = 0,
+    bad_replies: u32 = 0,
+};
+
+
 
 const no_wait: std.Io.Timeout = .{ .duration = .{ .clock = .awake, .raw = .zero } };
 
@@ -73,7 +97,7 @@ fn sendThrusters(state: *State) !void {
     try readReplies(mc, serial);
 }
 
-fn readReplies(mc: *context.MicroControllerContext, serial: *SerialDriver) !void {
+fn readReplies(mc: *MicroControllerContext, serial: *SerialDriver) !void {
     var buf: [64]u8 = undefined;
     while (true) {
         const n = try serial.read(mc.io, &buf);
@@ -83,7 +107,7 @@ fn readReplies(mc: *context.MicroControllerContext, serial: *SerialDriver) !void
 }
 
 /// Same sync-byte state machine as the firmware's consumeSerialByte.
-fn consumeReplyByte(mc: *context.MicroControllerContext, byte: u8) void {
+fn consumeReplyByte(mc: *MicroControllerContext, byte: u8) void {
     switch (mc.reply_len) {
         0 => if (byte != protocol.sync_byte_0) return,
         1 => if (byte != protocol.sync_byte_1) {

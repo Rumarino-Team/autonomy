@@ -1,8 +1,32 @@
-const context = @import("../Context.zig");
+const context = @import("../../Context.zig");
+const math = @import("../../math.zig");
 const State = context.State;
 const simulator_enabled = @import("build_options").simulator;
-const SimulationWorld = if (simulator_enabled) @import("../simulator/SimulationWorld.zig") else struct {};
+const SimulationWorld = if (simulator_enabled) @import("../../simulator/SimulationWorld.zig") else struct {};
 const vio = @import("vio.zig");
+
+pub const PerceptionContext = struct {
+    persistent_yolo_objects_array: [context.max_objects]context.Object,
+    seen_objects_len: u8,
+    delta_time: f64,
+    position_ok: context.AxisOk,
+    attitude_ok: context.AxisOk,
+    estimated_velocity: math.Vector3f,
+    /// Body frame (gyro).
+    estimated_angular_velocity: math.Vector3f,
+    estimated_acceleration: math.Vector3f,
+    estimated_attitude: math.Quaternionf,
+    estimated_position: math.Vector3f,
+    image_width: u32,
+    image_height: u32,
+    estimated_depth: f64,
+
+
+    
+    // DEPTH Estimation
+
+};
+
 
 var vio_state: vio.VioState = .{};
 

@@ -4,7 +4,7 @@
 //! live Jetson dump confirms the offsets. Do not share the fd with IMU_Daemon or the ZED SDK.
 const std = @import("std");
 const linux = std.os.linux;
-const context = @import("../Context.zig");
+const sensors = @import("sensors.zig");
 
 const default_path: [:0]const u8 = "/dev/spsc_bmi0";
 const dump_packets: u32 = 4;
@@ -33,7 +33,7 @@ pub const Device = struct {
     }
 
     /// Reads available SPSC bytes and returns the newest complete IMU sample.
-    pub fn readImu(self: *Device) !?context.ImuSample {
+    pub fn readImu(self: *Device) !?sensors.ImuSample {
         var buf: [512]u8 = undefined;
         const n = std.posix.read(self.fd, &buf) catch |err| switch (err) {
             error.WouldBlock => return error.WouldBlock,
@@ -47,8 +47,8 @@ pub const Device = struct {
         return self.parseBytes(buf[0..n]);
     }
 
-    fn parseBytes(self: *Device, bytes: []const u8) ?context.ImuSample {
-        var latest: ?context.ImuSample = null;
+    fn parseBytes(self: *Device, bytes: []const u8) ?sensors.ImuSample {
+        var latest: ?sensors.ImuSample = null;
         var offset: usize = 0;
         if (self.leftover_len != 0) {
             const need = provisional_sample_len - self.leftover_len;
@@ -73,7 +73,7 @@ pub const Device = struct {
     }
 };
 
-fn parseSample(raw: *const [provisional_sample_len]u8) context.ImuSample {
+fn parseSample(raw: *const [provisional_sample_len]u8) sensors.ImuSample {
     const timestamp = std.mem.readInt(u64, raw[0..8], .little);
     const ax = std.mem.readInt(i16, raw[8..10], .little);
     const ay = std.mem.readInt(i16, raw[10..12], .little);

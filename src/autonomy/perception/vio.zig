@@ -1,8 +1,8 @@
 //AI-GENERATED CODE
 // ALGORITHM NEEDS REVISION 
 const std = @import("std");
-const math = @import("../math.zig");
-const context = @import("../Context.zig");
+const math = @import("../../math.zig");
+const sensors = @import("../../drivers/camera/sensors.zig");
 
 pub const Vector2f = math.Vector2f;
 pub const Vector3f = math.Vector3f;
@@ -113,7 +113,7 @@ pub fn reset(vio: *VioState) void {
     vio.* = .{};
 }
 
-pub fn defaultIntrinsics(width: u32, height: u32) context.CameraIntrinsics {
+pub fn defaultIntrinsics(width: u32, height: u32) sensors.CameraIntrinsics {
     const w: f64 = @floatFromInt(width);
     const hfov_deg: f64 = 110.0;
     const fx = w * 0.5 / @tan(hfov_deg * std.math.pi / 360.0);
@@ -156,7 +156,7 @@ pub fn quatFromRotationVector(w: Vector3f) Quaternionf {
     return .{ w[0] * s, w[1] * s, w[2] * s, @cos(half) };
 }
 
-pub fn propagateImu(vio: *VioState, imu: context.ImuSample, dt: f64) void {
+pub fn propagateImu(vio: *VioState, imu: sensors.ImuSample, dt: f64) void {
     if (!(dt > 0) or !std.math.isFinite(dt)) return;
     const gyro = imu.angular_velocity - vio.bg;
     const accel = imu.linear_acceleration;
@@ -205,7 +205,7 @@ fn propagateCovariance(vio: *VioState, accel_unbiased: Vector3f, dt: f64) void {
     }
 }
 
-pub fn extractLeftGray(image: context.ImageFrame, out: []u8, out_w: *u32, out_h: *u32) bool {
+pub fn extractLeftGray(image: sensors.ImageFrame, out: []u8, out_w: *u32, out_h: *u32) bool {
     if (image.data.len == 0 or image.width == 0 or image.height == 0) return false;
     const src_w = if (image.format == .yuyv) image.width / 2 else image.width;
     if (src_w == 0) return false;
@@ -234,7 +234,7 @@ pub fn extractLeftGray(image: context.ImageFrame, out: []u8, out_w: *u32, out_h:
     return true;
 }
 
-fn sampleGray(image: context.ImageFrame, x: u32, y: u32, left_width: u32) u8 {
+fn sampleGray(image: sensors.ImageFrame, x: u32, y: u32, left_width: u32) u8 {
     const stride = if (image.stride != 0) image.stride else defaultStride(image);
     switch (image.format) {
         .mono8 => {
@@ -269,7 +269,7 @@ fn sampleGray(image: context.ImageFrame, x: u32, y: u32, left_width: u32) u8 {
     }
 }
 
-fn defaultStride(image: context.ImageFrame) u32 {
+fn defaultStride(image: sensors.ImageFrame) u32 {
     return switch (image.format) {
         .mono8 => image.width,
         .yuyv => image.width * 2,
@@ -740,8 +740,8 @@ fn triangulate(x1: Vector2f, x2: Vector2f, R: [3][3]f64, t: Vector3f) ?Vector3f 
 
 pub fn update(
     vio: *VioState,
-    image: context.ImageFrame,
-    imu: context.ImuSample,
+    image: sensors.ImageFrame,
+    imu: sensors.ImuSample,
     imu_ok: bool,
     convention: AccelConvention,
     dt_hint: f64,
@@ -814,7 +814,7 @@ pub fn update(
     };
 }
 
-fn maybeInitFromImu(vio: *VioState, imu: context.ImuSample) void {
+fn maybeInitFromImu(vio: *VioState, imu: sensors.ImuSample) void {
     const acc = imu.linear_acceleration;
     const acc_n = math.length3f(acc);
     const gyro_n = math.length3f(imu.angular_velocity);
@@ -1274,7 +1274,7 @@ fn eigenSym3(A_in: [3][3]f64, V: *[3][3]f64, evals: *[3]f64) void {
 
 // --- tests ---
 
-fn blankImu(accel: Vector3f, gyro: Vector3f, timestamp_ns: u64) context.ImuSample {
+fn blankImu(accel: Vector3f, gyro: Vector3f, timestamp_ns: u64) sensors.ImuSample {
     return .{
         .linear_acceleration = accel,
         .angular_velocity = gyro,

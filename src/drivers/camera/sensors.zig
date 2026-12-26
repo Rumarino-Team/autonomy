@@ -1,18 +1,197 @@
 //! Cameras and sensor capture: the ZED 2i V4L2 driver, the stereo sample layout,
 //! the legacy capture `Device`, simulated sensor generation, and the runtime v2 sensor stage.
 const std = @import("std");
-const math = @import("../math.zig");
-const context = @import("../Context.zig");
-const State = @import("../Context.zig").State;
+const math = @import("../../math.zig");
+const context = @import("../../Context.zig");
+const State = context.State;
 const zed_enabled = @import("build_options").zed_camera;
 const nano_enabled = @import("build_options").zed_x_nano;
 const v4l2_enabled = zed_enabled or nano_enabled;
 const simulator_enabled = @import("build_options").simulator;
-const SimSession = if (simulator_enabled) context.SimulationWorldContext else void;
-const SimulationWorld = if (simulator_enabled) @import("../simulator/SimulationWorld.zig") else void;
-const abi = @import("../simulator/Abi.zig");
+const SimulationWorld = if (simulator_enabled) @import("../../simulator/SimulationWorld.zig") else void;
+const SimSession = if (simulator_enabled) SimulationWorld.SimulationWorldContext else void;
+const abi = @import("../../simulator/Abi.zig");
 const runtime = abi.runtime;
 const compile = abi.compile;
+
+pub const imu_hz: usize = 400;
+pub const imu_samples_per_tick = (imu_hz + context.mission_hz - 1) / context.mission_hz;
+pub const imu_buffer_ticks: usize = 3;
+pub const imu_buffer_capacity = imu_samples_per_tick * imu_buffer_ticks;
+
+pub const ImuSample = struct {
+    /// Body frame, m/s^2, gravity included.
+    linear_acceleration: context.Vector3,
+    /// Body frame, rad/s.
+    angular_velocity: context.Vector3,
+    /// Only present if the IMU fuses orientation onboard.
+    orientation: ?context.Vector4,
+    magnetic_field: ?context.Vector3,
+    temperature_c: f32,
+    timestamp_ns: u64,
+};
+pub const ImuNoise = struct {
+    accel_noise_density: f64,
+    accel_random_walk: f64,
+    gyro_noise_density: f64,
+    gyro_random_walk: f64,
+};
+
+pub const ImuBuffer = struct {
+    items: [imu_buffer_capacity]ImuSample = undefined,
+    len: usize = 0,
+
+    pub fn append(self: *ImuBuffer, sample: ImuSample) !void {
+        if (self.len == self.items.len)
+            return error.ImuBuferFull;
+        self.items[self.len] = sample;
+        self.len += 1;
+    }
+    pub fn measurements(self: *const ImuBuffer) []const ImuSample {
+        return self.items[0..self.len];
+    }
+    pub fn reset(self: *ImuBuffer) void {
+        self.len = 0;
+    }
+};
+
+const CameraType = enum(u8) {
+    DepthCamera,
+    MonocularCamera,
+    // I'm not considering other type of cameras for now
+};
+
+pub const PixelFormat = enum(u8) { rgb8, bgr8, rgba8, mono8, yuyv, ba10 };
+pub const DepthEncoding = enum(u8) { u16_mm, f32_m };
+pub const DistortionModel = enum(u8) { none, plumb_bob, equidistant }; // radtan / fisheye
+pub const CameraIntrinsics = struct {
+    fx: f64,
+    fy: f64,
+    cx: f64,
+    cy: f64,
+    distortion_model: DistortionModel,
+    /// k1 k2 p1 p2 k3 for plumb_bob; k1..k4 for equidistant.
+    distortion: [5]f64,
+};
+/// Sensor frame expressed in the body frame.
+pub const Extrinsics = struct {
+    translation: context.Vector3,
+    rotation: context.Vector4,
+};
+pub const ImageFrame = struct {
+    data: []const u8,
+    width: u32,
+    height: u32,
+    /// Bytes per row; can be larger than width * bytes_per_pixel when rows are padded.
+    stride: u32,
+    format: PixelFormat,
+    timestamp_ns: u64,
+    sequence: u32,
+};
+pub const DepthFrame = struct {
+    data: []const u8,
+    width: u32,
+    height: u32,
+    stride: u32,
+    encoding: DepthEncoding,
+    /// Multiply the raw value by this to get meters (0.001 for u16_mm).
+    depth_scale: f32,
+    min_range_m: f32,
+    max_range_m: f32,
+    timestamp_ns: u64,
+    sequence: u32,
+};
+
+pub const V4l2Data = struct {
+    fd: c_int,
+    /// Full side-by-side width; the left eye is the first `width / 2` pixels of each row.
+    width: u32,
+    height: u32,
+    /// Bytes per row. Can exceed `width * 2` because the driver may pad rows for alignment.
+    stride: u32,
+    /// Driver buffers mapped into this process; reading them needs no copy out of the kernel.
+    buffers: [4][]align(std.heap.page_size_min) u8,
+    buffer_len: u32,
+    /// Whether VIDIOC_STREAMON succeeded, so shutdown knows to call VIDIOC_STREAMOFF.
+    streaming: bool,
+    /// Buffer that `SensorContext.rgb` points into. The driver can't reuse it until it is queued again.
+    held_index: ?u32,
+};
+
+/// Simulator ground truth carried with a sensor sample.
+pub const GroundTruth = struct {
+    active: bool = false,
+    camera_pose: math.Pose = .{ .pos = @splat(0), .quat = .{ 0, 0, 0, 1 } },
+    position_ok: context.AxisOk = @splat(false),
+    attitude_ok: context.AxisOk = @splat(false),
+    objects_len: u8 = 0,
+    objects: [context.max_objects]context.Object = undefined,
+};
+
+pub const SensorSimulatedData = struct {
+    // Fill with the data of the simulation
+    // In my arquitecture I think that Simulation things
+    // Should be more of a platform rather than a separated object
+    // In the applications.
+    timestamp_ns: u64 = 0,
+    image_width: u32 = 0,
+    image_height: u32 = 0,
+    accel: context.Vector3 = @splat(0),
+    gyro: context.Vector3 = @splat(0),
+    imu_quat: context.Vector4 = .{ 0, 0, 0, 1 },
+    pressure_depth: f64 = 0,
+    pressure_depth_ok: bool = false,
+    ground_truth: GroundTruth = .{},
+    /// Last generated robot-sensor readings. Camera object slices point into `detections`.
+    samples: []runtime.SensorSample = &.{},
+    detections: []runtime.Detection = &.{},
+};
+
+pub const PlatformData = union(context.PlatformType) {
+    Linux: V4l2Data,
+    Simulation: SensorSimulatedData,
+};
+
+pub const SensorContext = struct {
+    platform_data: PlatformData,
+    imu_buffer: ImuBuffer = .{},
+    /// Latest RGB view; on Linux this may alias a mapped V4L2 buffer (see V4l2Data.held_index).
+    rgb: ImageFrame = .{
+        .data = &.{},
+        .width = 0,
+        .height = 0,
+        .stride = 0,
+        .format = .yuyv,
+        .timestamp_ns = 0,
+        .sequence = 0,
+    },
+    /// Latest IMU sample. Simulation fills this each tick; Linux stays `imu_ok = false` until a driver exists.
+    imu: ImuSample = .{
+        .linear_acceleration = @splat(0),
+        .angular_velocity = @splat(0),
+        .orientation = null,
+        .magnetic_field = null,
+        .temperature_c = 0,
+        .timestamp_ns = 0,
+    },
+    imu_ok: bool = false,
+    /// Linux ZED MCU hidraw fd. `-1` when the HID IMU is closed.
+    imu_hid_fd: c_int = -1,
+    /// Linux ZED X Nano right eye. `null` on ZED 2i and simulation.
+    right: ?V4l2Data = null,
+    /// Latest right-eye view; on Nano this aliases a mapped V4L2 buffer.
+    rgb_right: ImageFrame = .{
+        .data = &.{},
+        .width = 0,
+        .height = 0,
+        .stride = 0,
+        .format = .ba10,
+        .timestamp_ns = 0,
+        .sequence = 0,
+    },
+    /// Linux ZED X SPSC IMU fd. `-1` when the SPSC device is closed.
+    imu_spsc_fd: c_int = -1,
+};
 const max_sim_sensors = 64;
 /// Only usable when built with `-Dzed-camera` or `-Dzed-x-nano`.
 const zed = ZedV4l2Driver;
@@ -287,8 +466,6 @@ pub const Sample = struct {
     ground_truth: GroundTruth = .{},
 };
 
-pub const GroundTruth = context.GroundTruth;
-
 /// Raw stereo capture and IMU samples. No detection or pose estimation.
 pub const Device = struct {
     backend: Backend = .none,
@@ -326,7 +503,7 @@ pub const Device = struct {
                 if (session.sensor_len > max_sim_sensors) return error.SceneCapacity;
                 var samples: [max_sim_sensors]runtime.SensorSample = @splat(.{});
                 var detections: [context.max_objects]runtime.Detection = undefined;
-                var sim: context.SensorSimulatedData = .{
+                var sim: SensorSimulatedData = .{
                     .samples = samples[0..session.sensor_len],
                     .detections = detections[0..],
                 };
@@ -352,12 +529,12 @@ pub const Device = struct {
 };
 
 /// Points `sensor.rgb` at the newest driver buffer without copying it.
-pub fn captureV4l2Frame(sensor: *context.SensorContext, v4l2: *context.V4l2Data) !void {
+pub fn captureV4l2Frame(sensor: *SensorContext, v4l2: *V4l2Data) !void {
     const ready = if (nano_enabled) try acquireNanoPair(sensor, v4l2, true) else try acquireCameraFrame(sensor, v4l2, true);
     if (!ready) return error.V4l2Timeout;
 }
 
-fn acquireCameraFrame(sensor: *context.SensorContext, v4l2: *context.V4l2Data, comptime blocking: bool) !bool {
+fn acquireCameraFrame(sensor: *SensorContext, v4l2: *V4l2Data, comptime blocking: bool) !bool {
     if (!v4l2_enabled) return error.ZedCameraNotBuilt;
     if (v4l2.held_index) |index| {
         v4l2.held_index = null;
@@ -382,7 +559,7 @@ fn acquireCameraFrame(sensor: *context.SensorContext, v4l2: *context.V4l2Data, c
     return true;
 }
 
-fn acquireNanoPair(sensor: *context.SensorContext, left: *context.V4l2Data, comptime blocking: bool) !bool {
+fn acquireNanoPair(sensor: *SensorContext, left: *V4l2Data, comptime blocking: bool) !bool {
     if (!nano_enabled) return error.ZedNanoNotBuilt;
     const right = if (sensor.right) |*eye| eye else return error.CameraNotConfigured;
     if (!nano_left_ready) nano_left_ready = try acquireCameraFrame(sensor, left, blocking);
@@ -395,7 +572,7 @@ fn acquireNanoPair(sensor: *context.SensorContext, left: *context.V4l2Data, comp
     return true;
 }
 
-fn acquireRightFrame(sensor: *context.SensorContext, v4l2: *context.V4l2Data, comptime blocking: bool) !bool {
+fn acquireRightFrame(sensor: *SensorContext, v4l2: *V4l2Data, comptime blocking: bool) !bool {
     if (!nano_enabled) return error.ZedNanoNotBuilt;
     if (v4l2.held_index) |index| {
         v4l2.held_index = null;
@@ -431,13 +608,14 @@ fn dequeueLatestNonblock(fd: c_int) !?zed.Buffer {
     return latest;
 }
 
-pub fn captureSimulation(sim: *context.SensorSimulatedData, world: *const context.SimulationWorldContext) !void {
+pub fn captureSimulation(sim: *SensorSimulatedData, world: *const SimSession) !void {
     if (comptime !simulator_enabled) return error.SimulatorNotBuilt;
     return captureSimulationEnabled(sim, world);
 }
 
 
-fn captureSimulationEnabled(sim: *context.SensorSimulatedData, world: *const context.SimulationWorldContext) !void {
+fn captureSimulationEnabled(sim: *SensorSimulatedData, world: *const SimSession) !void {
+    if (comptime !simulator_enabled) return error.SimulatorNotBuilt;
     if (!world.live) return error.SimulationNotInitialized;
     if (sim.samples.len != world.sensor_len) return error.SensorScratchMissing;
 
@@ -489,7 +667,7 @@ fn captureSimulationEnabled(sim: *context.SensorSimulatedData, world: *const con
     }
 }
 
-fn initSimulation(sim: *context.SensorSimulatedData, world: *const context.SimulationWorldContext) !void {
+fn initSimulation(sim: *SensorSimulatedData, world: *const SimSession) !void {
     if (comptime !simulator_enabled) return error.SimulatorNotBuilt;
     if (!world.live) return error.SimulationNotInitialized;
     sim.samples = try world.allocator.alloc(runtime.SensorSample, world.sensor_len);
@@ -498,7 +676,7 @@ fn initSimulation(sim: *context.SensorSimulatedData, world: *const context.Simul
     @memset(sim.samples, .{});
 }
 
-fn deinitSimulation(sim: *context.SensorSimulatedData, allocator: std.mem.Allocator) void {
+fn deinitSimulation(sim: *SensorSimulatedData, allocator: std.mem.Allocator) void {
     if (comptime !simulator_enabled) return;
     if (sim.detections.len != 0) allocator.free(sim.detections);
     if (sim.samples.len != 0) allocator.free(sim.samples);
@@ -507,7 +685,8 @@ fn deinitSimulation(sim: *context.SensorSimulatedData, allocator: std.mem.Alloca
 }
 
 /// Samples every due robot sensor from `world`, then assembles the body-frame observation.
-fn sampleWorld(sim: *context.SensorSimulatedData, world: *const context.SimulationWorldContext) !runtime.Observation {
+fn sampleWorld(sim: *SensorSimulatedData, world: *const SimSession) !runtime.Observation {
+    if (comptime !simulator_enabled) return error.SimulatorNotBuilt;
     const bodies = world.states;
     const previous_linear = world.previous_linear;
     const previous_angular = world.previous_angular;
@@ -668,13 +847,14 @@ fn project(camera: runtime.Camera, corners: [8]runtime.Vec3, out: *runtime.Detec
 }
 
 fn cameraSample(
-    scene: *const context.SimulationWorldContext,
+    scene: *const SimSession,
     sensor: *const compile.Sensor,
     camera: runtime.Camera,
     bodies: []const runtime.BodyState,
     objects: []runtime.Detection,
     mount: runtime.Pose,
 ) []const runtime.Detection {
+    if (comptime !simulator_enabled) return &.{};
     @setFloatMode(.strict);
     var count: usize = 0;
     const inverse = math.quaternionConjugate(mount.quat);
@@ -711,7 +891,8 @@ fn cameraSample(
     return objects[0..count];
 }
 
-fn timestep(world: *const context.SimulationWorldContext) f64 {
+fn timestep(world: *const SimSession) f64 {
+    if (comptime !simulator_enabled) return 0;
     return @as(f64, @floatFromInt(world.dt_numerator)) / @as(f64, @floatFromInt(world.dt_denominator));
 }
 
@@ -727,8 +908,8 @@ fn posePoint(pose: runtime.Pose, point: runtime.Vec3) runtime.Vec3 {
     return pose.pos + math.quaternionRotate(pose.quat, point);
 }
 
-fn v4l2FromDevice(device: zed.ZedV4l2) context.V4l2Data {
-    var v4l2: context.V4l2Data = .{
+fn v4l2FromDevice(device: zed.ZedV4l2) V4l2Data {
+    var v4l2: V4l2Data = .{
         .fd = device.fd,
         .width = device.width,
         .height = device.height,
@@ -742,7 +923,7 @@ fn v4l2FromDevice(device: zed.ZedV4l2) context.V4l2Data {
     return v4l2;
 }
 
-fn openV4l2(sensor: *context.SensorContext, device_path: []const u8) !void {
+fn openV4l2(sensor: *SensorContext, device_path: []const u8) !void {
     if (!zed_enabled) return error.ZedCameraNotBuilt;
     sensor.platform_data = .{ .Linux = v4l2FromDevice(try zed.ZedV4l2.open(device_path)) };
 }
@@ -775,7 +956,7 @@ fn findZedxNodes(left: *[256]u8, right: *[256]u8) !struct { left_len: usize, rig
     return error.ZedXCameraNotFound;
 }
 
-fn openNano(sensor: *context.SensorContext) !void {
+fn openNano(sensor: *SensorContext) !void {
     if (!nano_enabled) return error.ZedNanoNotBuilt;
     var left_path: [256]u8 = undefined;
     var right_path: [256]u8 = undefined;
@@ -846,7 +1027,7 @@ pub fn deinit(state: *State) void {
     }
 }
 
-fn publishSimulationImu(sensor: *context.SensorContext) !void {
+fn publishSimulationImu(sensor: *SensorContext) !void {
     const simulation_data = sensor.platform_data.Simulation;
     try sensor.imu_buffer.append(.{
         .linear_acceleration = simulation_data.accel,

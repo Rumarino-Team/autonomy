@@ -1,6 +1,89 @@
-const context = @import("../Context.zig");
-const math = @import("../math.zig");
-const State = @import("../Context.zig").State;
+const context = @import("../../Context.zig");
+const math = @import("../../math.zig");
+const State = context.State;
+
+pub const Vector2 = context.Vector2;
+pub const Vector3 = context.Vector3;
+pub const Vector4 = context.Vector4;
+pub const Vector6 = context.Vector6;
+
+pub const ControlVariables = 3 + 3 + 3 + 3; // Positions xyz, Rotations rpy, velocities dxdydz, angular velocities drdpdy
+
+pub const OdometryPid = struct {
+    rotation_gate: f64,
+    kp: Vector6,
+    ki: Vector6,
+    kd: Vector6,
+};
+
+/// Inner loop of the cascade. Lanes 0..3 are body linear velocity (force out),
+/// lanes 3..6 are body angular velocity (torque out).
+pub const VelocityPid = struct {
+    kp: Vector6,
+    ki: Vector6,
+    kd: Vector6,
+    /// Clamp on the setpoint the outer position/attitude loop asks for (m/s, rad/s).
+    max_velocity: Vector6,
+};
+
+pub const PidConstants = [ControlVariables]f32;
+
+pub const Ibvs_vector =  struct {
+    cx: f64,
+    cy: f64,
+    height: f64, 
+};
+
+/// Body-frame translation toward a target, plus the orientation to hold.
+const BodyCommand = struct {
+    translation: Vector3,
+    orientation: Vector4,
+    velocity:   Vector3,
+    angular_velocity: Vector3
+};
+
+
+
+pub const ControlContext = struct {
+    target_position: Vector3,
+    target_velocity: Vector3,
+    target_ibvs_camera_vector: Ibvs_vector,
+    target_orientation: Vector4,
+    target_angular_velocity: Vector3,
+    direct_controlled_translation: ?Vector3,
+
+    odometry: OdometryPid,
+    pose_sum_err: Vector6,
+    pose_prev_err: Vector6,
+    velocity_pid: VelocityPid,
+    velocity_sum_err: Vector6,
+    velocity_prev_err: Vector6,
+
+    current_ibvs_state: Ibvs_vector,
+    ibvs_center_deadband: f32,
+
+    available_vioslam_degress: [context.DOF6]bool,
+
+    tilt_correction: Vector3,
+    force_error: Vector3,
+    pose_prev_timestamp_ns: ?u64,
+    rotation_limit: Vector3,
+    camera_forward: Vector3,
+
+    /// Row i maps the body wrench {Fx, Fy, Fz, Mx, My, Mz} to thruster i. Unused rows stay zero.
+    tam: [context.thruster_count]Vector6,
+    force_directions: math.ThrustDirections,
+    moment_directions: math.ThrustDirections,
+    ibvs_interaction: [ControlVariables][context.IBVSDOF]f64,
+    goal_dist_threshold: f64,
+    thrustor_saturate: f64,
+    /// Written by a peer. Copied onto `thrusters` while the mission is `thruster_control`.
+    commanded_thrusters: [context.thruster_count]f64,
+    thrusters: [context.thruster_count]f64,
+};
+
+
+
 
 const zero3: math.Vector3f = @splat(0);
 
