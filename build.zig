@@ -15,7 +15,7 @@ pub fn build(b: *std.Build) !void {
         }),
     });
 
-    const simulator = b.option(bool, "simulator", "Compile the native Zig/MuJoCo simulator") orelse false;
+    const simulator = b.option(bool, "simulator", "Compile the native Zig/MuJoCo simulator") orelse true;
     const peers = b.option(bool, "peers", "Compile UDP peer endpoints") orelse false;
     const zed_camera = b.option(bool, "zed-camera", "Enable ZED 2i V4L2 capture backend (no ZED SDK)") orelse false;
     const zed_x_nano = b.option(bool, "zed-x-nano", "Enable ZED X Nano dual V4L2 + SPSC IMU capture (no ZED SDK)") orelse false;

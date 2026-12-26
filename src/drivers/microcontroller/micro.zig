@@ -65,7 +65,8 @@ pub const ThrusterCommand = struct {
 pub fn init(state: *State, io: std.Io) !void {
     const mc = &state.micro;
     mc.io = io;
-    const path = Configuration.serial_device orelse return;
+    if (comptime Configuration.serial_device == null) return;
+    const path = comptime Configuration.serial_device.?;
     if (Configuration.robot != .proteus) return error.NoFirmwareForRobot;
     mc.serial = try serialOpen(io, path, Configuration.serial_baud, &mc.tx_buffer, mc.reply[0..0]);
 }
@@ -98,12 +99,20 @@ fn sendThrusters(state: *State) !void {
 }
 
 fn readReplies(mc: *MicroControllerContext, serial: *SerialDriver) !void {
+    while (try readReplyBatch(mc, serial)) {}
+}
+
+pub fn pollReply(state: *State) !void {
+    const mc = &state.micro;
+    const serial = if (mc.serial) |*open| open else return;
+    _ = try readReplyBatch(mc, serial);
+}
+
+fn readReplyBatch(mc: *MicroControllerContext, serial: *SerialDriver) !bool {
     var buf: [64]u8 = undefined;
-    while (true) {
-        const n = try serial.read(mc.io, &buf);
-        if (n == 0) return;
-        for (buf[0..n]) |byte| consumeReplyByte(mc, byte);
-    }
+    const n = try serial.read(mc.io, &buf);
+    for (buf[0..n]) |byte| consumeReplyByte(mc, byte);
+    return n != 0;
 }
 
 /// Same sync-byte state machine as the firmware's consumeSerialByte.
@@ -143,9 +152,9 @@ fn consumeReplyByte(mc: *MicroControllerContext, byte: u8) void {
 
 pub fn MicroController(state: *State) !void {
     switch (Configuration.platform) {
-        .Linux => try sendThrusters(state),
+        .LinuxJetson, .LinuxLaptop => try sendThrusters(state),
         // SimulationWorldTick reads state.control.thrusters directly.
-        .Simulation => {},
+        .LinuxSimulator, .SimFuzzing => {},
     }
 }
 

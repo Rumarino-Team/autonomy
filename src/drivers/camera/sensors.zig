@@ -102,20 +102,26 @@ pub const DepthFrame = struct {
     sequence: u32,
 };
 
+const CapturedFrame = struct {
+    index: u32,
+    image: ImageFrame,
+};
+
 pub const V4l2Data = struct {
-    fd: c_int,
+    fd: c_int = -1,
     /// Full side-by-side width; the left eye is the first `width / 2` pixels of each row.
-    width: u32,
-    height: u32,
+    width: u32 = 0,
+    height: u32 = 0,
     /// Bytes per row. Can exceed `width * 2` because the driver may pad rows for alignment.
-    stride: u32,
+    stride: u32 = 0,
     /// Driver buffers mapped into this process; reading them needs no copy out of the kernel.
-    buffers: [4][]align(std.heap.page_size_min) u8,
-    buffer_len: u32,
+    buffers: [4][]align(std.heap.page_size_min) u8 = undefined,
+    buffer_len: u32 = 0,
     /// Whether VIDIOC_STREAMON succeeded, so shutdown knows to call VIDIOC_STREAMOFF.
-    streaming: bool,
+    streaming: bool = false,
     /// Buffer that `SensorContext.rgb` points into. The driver can't reuse it until it is queued again.
-    held_index: ?u32,
+    held_index: ?u32 = null,
+    pending: ?CapturedFrame = null,
 };
 
 /// Simulator ground truth carried with a sensor sample.
@@ -147,7 +153,7 @@ pub const SensorSimulatedData = struct {
     detections: []runtime.Detection = &.{},
 };
 
-pub const PlatformData = union(context.PlatformType) {
+pub const PlatformData = union(enum) {
     Linux: V4l2Data,
     Simulation: SensorSimulatedData,
 };
@@ -199,8 +205,6 @@ const zed_hid = if (simulator_enabled) struct {} else @import("zed_hid.zig");
 const zed_spsc = if (simulator_enabled) struct {} else @import("zed_spsc.zig");
 var linux_imu: if (simulator_enabled) void else ?zed_hid.Device = if (simulator_enabled) {} else null;
 var linux_spsc: if (simulator_enabled) void else ?zed_spsc.Device = if (simulator_enabled) {} else null;
-var nano_left_ready = false;
-var nano_right_ready = false;
 
 /// ZED 2i side-by-side capture through V4L2 (YUYV) on Linux.
 /// Uses mmap streaming: the driver fills a ring of kernel buffers mapped into this process,
@@ -536,63 +540,56 @@ pub fn captureV4l2Frame(sensor: *SensorContext, v4l2: *V4l2Data) !void {
 
 fn acquireCameraFrame(sensor: *SensorContext, v4l2: *V4l2Data, comptime blocking: bool) !bool {
     if (!v4l2_enabled) return error.ZedCameraNotBuilt;
-    if (v4l2.held_index) |index| {
-        v4l2.held_index = null;
-        try zed.enqueue(v4l2.fd, index);
-    }
-
-    const buf = if (blocking) try zed.dequeueLatest(v4l2.fd) else (try dequeueLatestNonblock(v4l2.fd)) orelse return false;
-    errdefer zed.enqueue(v4l2.fd, buf.index) catch {};
-    if (buf.index >= v4l2.buffer_len) return error.V4l2BadBufferIndex;
-    if (buf.bytesused < @as(usize, v4l2.stride) * v4l2.height) return error.V4l2ShortFrame;
-
-    v4l2.held_index = buf.index;
-    sensor.rgb = .{
-        .data = v4l2.buffers[buf.index][0..buf.bytesused],
-        .width = v4l2.width,
-        .height = v4l2.height,
-        .stride = v4l2.stride,
-        .format = if (nano_enabled) .ba10 else .yuyv,
-        .timestamp_ns = zed.timestampNs(&buf),
-        .sequence = buf.sequence,
-    };
+    const frame = (try dequeueFrame(v4l2, .yuyv, blocking)) orelse return false;
+    if (publishFrame(v4l2, &sensor.rgb, frame)) |old| try zed.enqueue(v4l2.fd, old);
     return true;
 }
 
 fn acquireNanoPair(sensor: *SensorContext, left: *V4l2Data, comptime blocking: bool) !bool {
     if (!nano_enabled) return error.ZedNanoNotBuilt;
     const right = if (sensor.right) |*eye| eye else return error.CameraNotConfigured;
-    if (!nano_left_ready) nano_left_ready = try acquireCameraFrame(sensor, left, blocking);
-    if (!nano_right_ready) {
-        nano_right_ready = try acquireRightFrame(sensor, right, blocking);
-    }
-    if (!nano_left_ready or !nano_right_ready) return false;
-    nano_left_ready = false;
-    nano_right_ready = false;
+    if (left.pending == null) left.pending = try dequeueFrame(left, .ba10, blocking);
+    if (right.pending == null) right.pending = try dequeueFrame(right, .ba10, blocking);
+    const left_frame = left.pending orelse return false;
+    const right_frame = right.pending orelse return false;
+
+    const old_left = publishFrame(left, &sensor.rgb, left_frame);
+    const old_right = publishFrame(right, &sensor.rgb_right, right_frame);
+    left.pending = null;
+    right.pending = null;
+    const left_release = if (old_left) |index| zed.enqueue(left.fd, index) else {};
+    if (old_right) |index| try zed.enqueue(right.fd, index);
+    try left_release;
     return true;
 }
 
-fn acquireRightFrame(sensor: *SensorContext, v4l2: *V4l2Data, comptime blocking: bool) !bool {
-    if (!nano_enabled) return error.ZedNanoNotBuilt;
-    if (v4l2.held_index) |index| {
-        v4l2.held_index = null;
-        try zed.enqueue(v4l2.fd, index);
-    }
-    const buf = if (blocking) try zed.dequeueLatest(v4l2.fd) else (try dequeueLatestNonblock(v4l2.fd)) orelse return false;
-    errdefer zed.enqueue(v4l2.fd, buf.index) catch {};
+fn dequeueFrame(v4l2: *V4l2Data, format: PixelFormat, comptime blocking: bool) !?CapturedFrame {
+    const buf = if (blocking) try zed.dequeueLatest(v4l2.fd) else (try dequeueLatestNonblock(v4l2.fd)) orelse return null;
     if (buf.index >= v4l2.buffer_len) return error.V4l2BadBufferIndex;
+    errdefer zed.enqueue(v4l2.fd, buf.index) catch {};
+    const bytes = v4l2.buffers[buf.index];
     if (buf.bytesused < @as(usize, v4l2.stride) * v4l2.height) return error.V4l2ShortFrame;
-    v4l2.held_index = buf.index;
-    sensor.rgb_right = .{
-        .data = v4l2.buffers[buf.index][0..buf.bytesused],
-        .width = v4l2.width,
-        .height = v4l2.height,
-        .stride = v4l2.stride,
-        .format = .ba10,
-        .timestamp_ns = zed.timestampNs(&buf),
-        .sequence = buf.sequence,
+    if (buf.bytesused > bytes.len) return error.V4l2InvalidFrameSize;
+
+    return .{
+        .index = buf.index,
+        .image = .{
+            .data = bytes[0..buf.bytesused],
+            .width = v4l2.width,
+            .height = v4l2.height,
+            .stride = v4l2.stride,
+            .format = format,
+            .timestamp_ns = zed.timestampNs(&buf),
+            .sequence = buf.sequence,
+        },
     };
-    return true;
+}
+
+fn publishFrame(v4l2: *V4l2Data, image: *ImageFrame, frame: CapturedFrame) ?u32 {
+    const previous = v4l2.held_index;
+    v4l2.held_index = frame.index;
+    image.* = frame.image;
+    return previous;
 }
 
 fn dequeueLatestNonblock(fd: c_int) !?zed.Buffer {
@@ -612,7 +609,6 @@ pub fn captureSimulation(sim: *SensorSimulatedData, world: *const SimSession) !v
     if (comptime !simulator_enabled) return error.SimulatorNotBuilt;
     return captureSimulationEnabled(sim, world);
 }
-
 
 fn captureSimulationEnabled(sim: *SensorSimulatedData, world: *const SimSession) !void {
     if (comptime !simulator_enabled) return error.SimulatorNotBuilt;
@@ -698,7 +694,7 @@ fn sampleWorld(sim: *SensorSimulatedData, world: *const SimSession) !runtime.Obs
     var routing = runtime.Routing.initFill(null);
     for (0..world.sensor_len) |index| {
         const record = compile.childAt(compile.Sensor, sensors, links, robot_entity.sensor_children, index);
-        const kind: runtime.SensorKind = @enumFromInt(@intFromEnum(record.kind));
+        const kind: runtime.SensorKind = @fromBackingInt(@intCast(@backingInt(record.kind)));
         routing.set(kind, @fromBackingInt(@intCast(index)));
         const reading = &sim.samples[index];
         if (tick != 0 and tick % record.period_ticks != 0) continue;
@@ -930,7 +926,7 @@ fn openV4l2(sensor: *SensorContext, device_path: []const u8) !void {
 
 fn cardLooksLikeZedx(card: [32]u8) bool {
     const name = std.mem.sliceTo(&card, 0);
-    return std.ascii.indexOfIgnoreCase(name, "zedx") != null;
+    return std.ascii.findIgnoreCase(name, "zedx") != null;
 }
 
 fn findZedxNodes(left: *[256]u8, right: *[256]u8) !struct { left_len: usize, right_len: usize } {
@@ -968,32 +964,27 @@ fn openNano(sensor: *SensorContext) !void {
         sensor.platform_data.Linux.streaming,
     );
     sensor.right = v4l2FromDevice(try zed.ZedV4l2.openBayer(right_path[0..lens.right_len]));
-    nano_left_ready = false;
-    nano_right_ready = false;
 }
 
 pub fn init(state: *State) !void {
     switch (context.Configuration.platform) {
-        .Linux => {
-            if (comptime simulator_enabled) unreachable;
+        .LinuxJetson, .LinuxLaptop => {
+            state.sensor = .{ .platform_data = .{ .Linux = .{} } };
+            if (comptime !v4l2_enabled) return;
             if (comptime nano_enabled) {
                 try openNano(&state.sensor);
+                errdefer deinit(state);
                 linux_spsc = try zed_spsc.Device.open();
                 state.sensor.imu_spsc_fd = linux_spsc.?.fd;
             } else {
                 try openV4l2(&state.sensor, context.Configuration.camera_device);
-                errdefer zed.close(
-                    state.sensor.platform_data.Linux.fd,
-                    state.sensor.platform_data.Linux.buffers[0..state.sensor.platform_data.Linux.buffer_len],
-                    state.sensor.platform_data.Linux.streaming,
-                );
-                if (!zed_enabled) return error.ZedCameraNotBuilt;
+                errdefer deinit(state);
                 linux_imu = try zed_hid.Device.open();
                 state.sensor.imu_hid_fd = linux_imu.?.fd;
             }
         },
-        .Simulation => {
-            state.sensor.platform_data = .{ .Simulation = .{} };
+        .LinuxSimulator, .SimFuzzing => {
+            state.sensor = .{ .platform_data = .{ .Simulation = .{} } };
             const sim = &state.sensor.platform_data.Simulation;
             try initSimulation(sim, &state.simulator);
             try captureSimulation(sim, &state.simulator);
@@ -1047,48 +1038,29 @@ pub fn acquireCamera(state: *State) !bool {
     };
 }
 
-pub fn acquireCameraEye(state: *State, right_eye: bool) !void {
-    if (!nano_enabled) return;
-    switch (state.sensor.platform_data) {
-        .Linux => |*v4l2| {
-            if (right_eye) {
-                const right = if (state.sensor.right) |*eye| eye else return error.CameraNotConfigured;
-                if (!nano_right_ready) nano_right_ready = try acquireRightFrame(&state.sensor, right, false);
-            } else if (!nano_left_ready) {
-                nano_left_ready = try acquireCameraFrame(&state.sensor, v4l2, false);
-            }
-        },
-        .Simulation => {},
-    }
-}
-
-pub fn nanoPairReady() bool {
-    return nano_enabled and nano_left_ready and nano_right_ready;
-}
-
-pub fn finishNanoPair() void {
-    nano_left_ready = false;
-    nano_right_ready = false;
-}
-
-pub fn acquireImu(state: *State) !void {
-    if (comptime simulator_enabled) return else {
-        if (comptime nano_enabled) {
-            const imu = if (linux_spsc) |*device| device else return error.ImuNotConfigured;
-            const sample = imu.readImu() catch |err| switch (err) {
-                error.WouldBlock => return,
-                else => return err,
-            } orelse return;
-            try state.sensor.imu_buffer.append(sample);
-            return;
-        }
-        const imu = if (linux_imu) |*device| device else return error.ImuNotConfigured;
-        const sample = imu.readImu() catch |err| switch (err) {
-            error.WouldBlock, error.HidShortReport, error.HidUnexpectedReport => return,
+pub fn acquireImu(state: *State) !bool {
+    if (comptime simulator_enabled or !v4l2_enabled) return false;
+    const sample = if (comptime nano_enabled) sample: {
+        const imu = if (linux_spsc) |*device| device else return error.ImuNotConfigured;
+        break :sample imu.readImu() catch |err| switch (err) {
+            error.WouldBlock => return false,
             else => return err,
-        } orelse return;
-        try state.sensor.imu_buffer.append(sample);
+        };
+    } else sample: {
+        const imu = if (linux_imu) |*device| device else return error.ImuNotConfigured;
+        break :sample imu.readImu() catch |err| switch (err) {
+            error.WouldBlock, error.HidShortReport, error.HidUnexpectedReport => return false,
+            else => return err,
+        };
+    };
+    const measurement = sample orelse return false;
+    const buffer = &state.sensor.imu_buffer;
+    if (buffer.len == buffer.items.len) {
+        std.mem.copyForwards(ImuSample, buffer.items[0 .. buffer.len - 1], buffer.items[1..]);
+        buffer.len -= 1;
     }
+    try buffer.append(measurement);
+    return true;
 }
 
 pub fn consumeImu(state: *State) void {
@@ -1103,16 +1075,23 @@ pub fn consumeImu(state: *State) void {
 }
 
 pub fn cameraFd(state: *const State) !std.posix.fd_t {
-    return switch (state.sensor.platform_data) {
-        .Linux => |v4l2| v4l2.fd,
-        .Simulation => error.CameraNotConfigured,
-    };
+    if (state.sensor.platform_data != .Linux) return error.CameraNotConfigured;
+    const fd = state.sensor.platform_data.Linux.fd;
+    return if (fd >= 0) fd else error.CameraNotConfigured;
 }
 
 pub fn cameraRightFd(state: *const State) ?std.posix.fd_t {
-    const right = state.sensor.right orelse return null;
-    if (right.fd < 0) return null;
-    return right.fd;
+    const right = if (state.sensor.right) |*eye| eye else return null;
+    return if (right.fd >= 0) right.fd else null;
+}
+
+pub fn cameraPollFd(state: *const State, right_eye: bool) ?std.posix.fd_t {
+    if (state.sensor.platform_data != .Linux) return null;
+    const v4l2 = if (right_eye)
+        if (state.sensor.right) |*right| right else return null
+    else
+        &state.sensor.platform_data.Linux;
+    return if (v4l2.fd >= 0 and v4l2.pending == null) v4l2.fd else null;
 }
 
 pub fn imuFd(state: *const State) ?std.posix.fd_t {
@@ -1128,6 +1107,7 @@ pub fn ReceiveSensor(state: *State) !void {
             state.sensor.imu_ok = false;
         },
         .Simulation => |*sim| {
+            if (comptime !simulator_enabled) return error.SimulatorNotBuilt;
             state.sensor.imu_buffer.reset();
             try captureSimulationEnabled(sim, &state.simulator);
             try publishSimulationImu(&state.sensor);

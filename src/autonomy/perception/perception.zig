@@ -45,8 +45,8 @@ pub fn CalculateDepth(state: *State) void {
 
 pub fn CalculateVIO(state: *State) void {
     const convention: vio.AccelConvention = switch (context.Configuration.platform) {
-        .Simulation => .simulation,
-        .Linux => .hardware,
+        .LinuxSimulator, .SimFuzzing => .simulation,
+        .LinuxJetson, .LinuxLaptop => .hardware,
     };
     const estimate = vio.update(
         &vio_state,
@@ -113,12 +113,12 @@ pub fn SimulatedGroundTruth(state: *State) void {
 
 pub fn Perception(state: *State) !void {
     switch (context.Configuration.platform) {
-        .Linux => {
+        .LinuxJetson, .LinuxLaptop => {
             CalculateDepth(state);
             CalculateVIO(state);
             RunYoloDetection(state);
             CalculateClassicalSLAM(state); // Loop Closures and Graphs optimizations
         },
-        .Simulation => SimulatedGroundTruth(state),
+        .LinuxSimulator, .SimFuzzing => SimulatedGroundTruth(state),
     }
 }

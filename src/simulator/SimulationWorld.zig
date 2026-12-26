@@ -303,7 +303,7 @@ pub fn SimulationWorldTick(state: *State) !void {
 }
 
 fn advanceFrame(state: *State, comptime allow_split: bool) !void {
-    if (Configuration.platform != .Simulation) return;
+    if (Configuration.platform != .LinuxSimulator and Configuration.platform != .SimFuzzing) return;
     const world = &state.simulator;
     if (!world.live) return error.SimulationNotInitialized;
 

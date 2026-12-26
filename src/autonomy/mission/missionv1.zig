@@ -41,17 +41,65 @@ pub const Goal = struct {
     Ibvs_vector: controller.Ibvs_vector,
 };
 
+pub const MissionId = enum(u8) {
+    prequalify_coco,
+    prequalify_robosub,
+    teleop,
+    mission_control,
+    thruster_control,
+};
 
+pub const MissionKind = enum(u8) {
+    point,
+    object,
+};
 
+pub const MissionManeuver = enum(u8) {
+    move,
+    pass,
+    circle,
+};
+
+/// One operator request. No `io` of its own, so the mission schema carries it as a single field.
+pub const MissionRequest = struct {
+    kind: MissionKind = .point,
+    maneuver: MissionManeuver = .move,
+    position: Context.Vector3 = @splat(0),
+    look_direction: Context.Vector3 = .{ 0, 1, 0 },
+    object_class: u8 = 0,
+    pending: bool = false,
+};
 
 pub const step_text_len = 64;
 pub const goal_snapshot_len = 100;
 
 pub const MissionContext = struct {
-    class: Class,
-    position: Vec,
-    orientation: Quat = math.identity,
+    mission_id: MissionId = .prequalify_robosub,
+    request: MissionRequest = .{},
+    /// Zero-filled past `step_len`.
+    step_text: [step_text_len]u8 = @splat(0),
+    step_len: u8 = 0,
+    /// Remaining goals in order. Entries past `goals_len` stay zeroed because the whole array is sent.
+    goals: [goal_snapshot_len]Goal = @splat(.{
+        .position = @splat(0),
+        .look_at = .{ 0, 0, 0, 1 },
+        .Ibvs_vector = .{ .cx = 0, .cy = 0, .height = 0 },
+    }),
+    goals_len: u8 = 0,
+    /// Wall-clock cutoff from `std.Io.Clock.awake`; `0` disables cooperative deadline checks.
+    deadline_ns: i96 = 0,
 
+    /// Truncates at `step_text_len`.
+    pub fn setStep(self: *MissionContext, text: []const u8) void {
+        const len = @min(text.len, step_text_len);
+        @memcpy(self.step_text[0..len], text[0..len]);
+        @memset(self.step_text[len..], 0);
+        self.step_len = @intCast(len);
+    }
+
+    pub fn step(self: *const MissionContext) []const u8 {
+        return self.step_text[0..@min(self.step_len, step_text_len)];
+    }
 };
 
 pub const Vec = @Vector(3, f64);

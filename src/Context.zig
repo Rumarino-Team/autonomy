@@ -2,6 +2,7 @@ const math = @import("math.zig");
 const std = @import("std");
 const protocol = @import("drivers/microcontroller/protocol.zig");
 const build = @import("build_options");
+const wait_queue = @import("runtime/AsyncWaitQueue.zig");
 
 pub const Vector3 = math.Vector3f; // Position and rotation
 pub const Vector2 = math.Vector2f; // 2d image points
@@ -52,7 +53,11 @@ pub const RobotId = enum { hydrus, proteus };
 
 /// Compile-time policy from `build_options`; never stored on `State`.
 pub const Configuration = struct {
-    pub const platform: PlatformType = if (build.simulator) .Simulation else .Linux;
+    pub const platform: PlatformType = if (build.simulator) .LinuxSimulator else .LinuxJetson;
+    pub const linux_io = platform == .LinuxJetson or platform == .LinuxLaptop;
+    /// Preserve camera-driven ticks on ZED builds. Without a camera, tick at mission_hz.
+    pub const waiting_policy: wait_queue.WaitingPolicy =
+        if (build.zed_camera or build.zed_x_nano) .Camera else .Timer;
     pub const robot: RobotId = .hydrus;
     pub const camera_device: [:0]const u8 = "/dev/video0";
     pub const sim_robot: [:0]const u8 = "hydrus";
@@ -74,6 +79,8 @@ comptime {
 }
 
 pub const State = struct {
+    wait_queue: if (Configuration.linux_io) ?wait_queue.LinuxQueue else void =
+        if (Configuration.linux_io) null else {},
     simulator: if (build.simulator) simulator.SimulationWorldContext else void, // TODO: We need to specialize this in Comptime
     visualizer: visualizer.VisualizerContext, // TODO: We need to specialize this in Comptime
     networking: networking.NetworkingContext,

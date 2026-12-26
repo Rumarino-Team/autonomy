@@ -1,31 +1,59 @@
-const std =  @import("std");
+const std = @import("std");
+const math = @import("../../math.zig");
+const context = @import("../../Context.zig");
+const controller = @import("../../autonomy/controller/controller.zig");
+const perception = @import("../../autonomy/perception/perception.zig");
 
+const State = context.State;
+const Vector3 = context.Vector3;
+const Vector6 = context.Vector6;
+const ControlContext = controller.ControlContext;
+const VelocityPid = controller.VelocityPid;
+const OdometryPid = controller.OdometryPid;
 
+/// Hydrus thruster allocation: row i maps body wrench to thruster i.
+const hydrus_tam = [_]Vector6{
+    .{ -2.4142, 1.0, 0.0, 0.0, 0.0, 1.0 },
+    .{ 2.4142, 1.0, 0.0, 0.0, 0.0, -1.0 },
+    .{ -2.4142, -1.0, 0.0, 0.0, 0.0, -1.0 },
+    .{ 2.4142, -1.0, 0.0, 0.0, 0.0, 1.0 },
+    .{ 0.0, 0.0, -1.0, -1.0, 1.0, 0.0 },
+    .{ 0.0, 0.0, -1.0, -1.0, -1.0, 0.0 },
+    .{ 0.0, 0.0, -1.0, 1.0, 1.0, 0.0 },
+    .{ 0.0, 0.0, -1.0, 1.0, -1.0, 0.0 },
+};
 
+const hydrus_odometry = OdometryPid{
+    .rotation_gate = 0.292699081688714,
+    .kp = .{ 1.0, 0.7, 1.1, 3.0, 6.0, 8.0 },
+    .ki = .{ 0.0, 0.0, 0.4, 1.0, 1.0, 0.0 },
+    .kd = .{ 0.3, 0.3, 0.35, 3.3, 6.2, 8.0 },
+};
 
+const hydrus_interaction = [6][3]f64{
+    .{ 0, 0, 0 },
+    .{ 0, 0, 4 },
+    .{ 0, -1, 0 },
+    .{ -1, 0, 0 },
+    .{ 0, 0, 0 },
+    .{ 0, 0, 0 },
+};
 
-/// Resets every context and loads the tuning of `Configuration.robot`.
-/// The robot tables are checked at compile time by `assertRobot`.
+const hydrus_rotation_limit: Vector3 = .{ 0, 0, 100 };
+const camera_forward: Vector3 = .{ 0, 1, 0 };
+
+/// Resets every context and loads Hydrus tuning.
 pub fn initState(state: *State) void {
     state.visualizer = .{};
-    // The socket is opened by networking.NetworkingInit.
     state.networking = .{};
-    // The serial port is opened by micro.init.
     state.micro = .{};
-    // Platform data is opened by sensors.init.
     state.sensor = .{ .platform_data = .{ .Simulation = .{} } };
     state.control = std.mem.zeroes(ControlContext);
-    state.perception = std.mem.zeroes(PerceptionContext);
+    state.perception = std.mem.zeroes(perception.PerceptionContext);
     state.perception.estimated_attitude = .{ 0, 0, 0, 1 };
-    state.mission = std.mem.zeroes(MissionContext);
-    state.mission_runner = .{};
+    state.mission = .{};
     state.mission_exec = .{};
-    state.camera_poll_armed = false;
-    state.camera_right_poll_armed = false;
-    state.imu_poll_armed = false;
 
-    const camera_forward: Vector3 = .{ 0, 1, 0 };
-    // TODO: Untuned starting point for the inner velocity loop; tune on each robot.
     const default_velocity_pid = VelocityPid{
         .kp = .{ 4.0, 4.0, 4.0, 2.0, 2.0, 2.0 },
         .ki = .{ 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 },
@@ -41,84 +69,16 @@ pub fn initState(state: *State) void {
     control.ibvs_center_deadband = 0.05;
     control.target_ibvs_camera_vector = .{ .cx = 0, .cy = 0, .height = 0.9 };
     control.velocity_pid = default_velocity_pid;
+    control.rotation_limit = hydrus_rotation_limit;
+    control.odometry = hydrus_odometry;
+    control.ibvs_interaction = @splat(@splat(0));
+    control.ibvs_interaction[0..hydrus_interaction.len].* = hydrus_interaction;
+    setAllocation(control, &hydrus_tam);
+    state.mission.mission_id = .prequalify_robosub;
 
-    switch (Configuration.robot) {
-        .hydrus => {
-            const hydrus_tam = [_]Vector6{
-                .{ -2.4142, 1.0, 0.0, 0.0, 0.0, 1.0 },
-                .{ 2.4142, 1.0, 0.0, 0.0, 0.0, -1.0 },
-                .{ -2.4142, -1.0, 0.0, 0.0, 0.0, -1.0 },
-                .{ 2.4142, -1.0, 0.0, 0.0, 0.0, 1.0 },
-                .{ 0.0, 0.0, -1.0, -1.0, 1.0, 0.0 },
-                .{ 0.0, 0.0, -1.0, -1.0, -1.0, 0.0 },
-                .{ 0.0, 0.0, -1.0, 1.0, 1.0, 0.0 },
-                .{ 0.0, 0.0, -1.0, 1.0, -1.0, 0.0 },
-            };
-            const hydrus_odometry = OdometryPid{
-                .rotation_gate = 0.292699081688714,
-                .kp = .{ 1.0, 0.7, 1.1, 3.0, 6.0, 8.0 },
-                .ki = .{ 0.0, 0.0, 0.4, 1.0, 1.0, 0.0 },
-                .kd = .{ 0.3, 0.3, 0.35, 3.3, 6.2, 8.0 },
-            };
-            const hydrus_interaction = [6][3]f64{
-                .{ 0, 0, 0 },
-                .{ 0, 0, 4 },
-                .{ 0, -1, 0 },
-                .{ -1, 0, 0 },
-                .{ 0, 0, 0 },
-                .{ 0, 0, 0 },
-            };
-            const hydrus_rotation_limit: Vector3 = .{ 0, 0, 100 };
-            comptime assertRobot("hydrus", &hydrus_tam, hydrus_odometry, hydrus_interaction, hydrus_rotation_limit, camera_forward);
-
-            control.rotation_limit = hydrus_rotation_limit;
-            control.odometry = hydrus_odometry;
-            control.ibvs_interaction = @splat(@splat(0));
-            control.ibvs_interaction[0..hydrus_interaction.len].* = hydrus_interaction;
-            setAllocation(control, &hydrus_tam);
-            state.mission.mission_id = .prequalify_robosub;
-        },
-        .proteus => {
-            const proteus_tam = [_]Vector6{
-                .{ 0.0, 1.0, 0.0, 0.0, 0.0, 1.0 },
-                .{ 0.0, 1.0, 0.0, 0.0, 0.0, -1.0 },
-                .{ 0.0, 0.0, -1.0, 1.0, 1.0, 0.0 },
-                .{ 0.0, 0.0, -1.0, 1.0, -1.0, 0.0 },
-                .{ 0.0, 0.0, -1.0, -1.0, 1.0, 0.0 },
-                .{ 0.0, 0.0, -1.0, -1.0, -1.0, 0.0 },
-            };
-            const proteus_odometry = OdometryPid{
-                .rotation_gate = 0.392699081688714,
-                .kp = .{ 1.0, 1.0, 2.2, 2.4, 2.4, 2.0 },
-                .ki = .{ 0.0, 0.0, 0.05, 0.05, 0.05, 0.0 },
-                .kd = .{ 0.1, 0.1, 0.4, 0.2, 0.2, 2.0 },
-            };
-            const proteus_interaction = [6][3]f64{
-                .{ 0, 0, 0 },
-                .{ 0, 0, 1 },
-                .{ 0, 0, 0 },
-                .{ 0, 0, 0 },
-                .{ 0, 0, 0 },
-                .{ -1, 0, 0 },
-            };
-            const proteus_rotation_limit: Vector3 = .{ 0.3, 0, 100 };
-            comptime {
-                if (proteus_tam.len != 6) @compileError("Proteus requires six TAM rows");
-                assertRobot("proteus", &proteus_tam, proteus_odometry, proteus_interaction, proteus_rotation_limit, camera_forward);
-            }
-
-            control.rotation_limit = proteus_rotation_limit;
-            control.odometry = proteus_odometry;
-            control.target_ibvs_camera_vector.height = 0.35;
-            control.ibvs_interaction = @splat(@splat(0));
-            control.ibvs_interaction[0..proteus_interaction.len].* = proteus_interaction;
-            setAllocation(control, &proteus_tam);
-            state.mission.mission_id = .mission_control;
-        },
-    }
+    comptime assertRobot("hydrus", &hydrus_tam, hydrus_odometry, hydrus_interaction, hydrus_rotation_limit, camera_forward);
 }
 
-/// The two control projections depend only on the robot's allocation matrix.
 fn setAllocation(control: *ControlContext, comptime rows: []const Vector6) void {
     control.tam = @splat(@splat(0));
     @memcpy(control.tam[0..rows.len], rows);
@@ -137,7 +97,7 @@ fn assertRobot(
     comptime odometry: OdometryPid,
     comptime interaction: [6][3]f64,
     comptime rotation_limit: math.Vector3f,
-    comptime camera_forward: math.Vector3f,
+    comptime camera_forward_axis: math.Vector3f,
 ) void {
     @setEvalBranchQuota(100_000);
     if (tam.len == 0 or tam.len > 8) @compileError(name ++ ": tam length out of range");
@@ -161,7 +121,7 @@ fn assertRobot(
             if (!std.math.isFinite(gain)) @compileError(name ++ ": interaction gain is not finite");
         }
     }
-    if (!(math.length3f(camera_forward) > 1e-4)) @compileError(name ++ ": camera_forward has zero length");
+    if (!(math.length3f(camera_forward_axis) > 1e-4)) @compileError(name ++ ": camera_forward has zero length");
 
     const forces = math.ThrustDirections.fromTamLinearForces(tam) catch {
         @compileError(name ++ ": TAM forces are not finite");
@@ -179,12 +139,9 @@ fn assertRobot(
         if (@abs(direct[i]) > 1e-3) continue;
         var recovered = false;
         for (forces.basis[0..forces.rank]) |thrust| {
-            const covered = math.coverForce(forces, moments, axis + thrust, rotation_limit, camera_forward);
+            const covered = math.coverForce(forces, moments, axis + thrust, rotation_limit, camera_forward_axis);
             if (@abs(covered.force[i]) > 1e-3) recovered = true;
         }
         if (!recovered) @compileError(name ++ ": body " ++ axis_name ++ " force is not in the TAM and coverForce cannot recover it");
     }
 }
-
-
-

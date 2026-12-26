@@ -34,18 +34,20 @@ const CommandPacket = extern struct {
     },
 };
 
-fn pollData(state: *State) !void {
+pub fn pollData(state: *State) !void {
     const socket = state.networking.socket orelse return;
     var buffer: [@sizeOf(CommandPacket)]u8 = undefined;
-    const message = try socket.receive(
-        state.networking.io,
-        &buffer,
-    );
-    if (message.flags.trunc or message.data.len != @sizeOf(CommandPacket))
-        return error.Invalid;
-
-    var reader = std.Io.Reader.fixed(message.data);
-    const packet = try reader.takeStructPointer(CommandPacket);
+    const size = while (true) {
+        const result = linux.recvfrom(socket.handle, &buffer, buffer.len, linux.MSG.DONTWAIT | linux.MSG.TRUNC, null, null);
+        switch (linux.errno(result)) {
+            .SUCCESS => break result,
+            .INTR => continue,
+            .AGAIN => return,
+            else => return error.ReceiveFailed,
+        }
+    };
+    if (size != buffer.len) return error.Invalid;
+    const packet = std.mem.bytesToValue(CommandPacket, &buffer);
 
     // x86_64 is little-endian, so the wire layout already matches.
     state.control.odometry.rotation_gate *= packet.pid_constants.rotation_gate;
@@ -54,6 +56,7 @@ fn pollData(state: *State) !void {
         state.control.odometry.ki[i] *= packet.pid_constants.ki[i];
         state.control.odometry.kd[i] *= packet.pid_constants.kd[i];
     }
+    state.networking.received_packets +%= 1;
 }
 
 fn Iovecs(comptime T: type) type {
@@ -108,7 +111,7 @@ pub const robot_port: u16 = 7101;
 pub const visualizer_port: u16 = 7111;
 pub fn init(state: *State, io: std.Io) !void {
     const net_ctx = &state.networking;
-    net_ctx.io = io;
+    net_ctx.* = .{ .io = io };
 
     const host = context.Configuration.visualizer_host orelse return;
     const destination = (if (host.len >= 2 and host[0] == '[' and host[host.len - 1] == ']')
@@ -138,11 +141,11 @@ fn SimulationSendData(_: *State) !void {
 
 pub fn Networking(state: *State) !void {
     switch (context.Configuration.platform) {
-        .Linux => {
+        .LinuxJetson, .LinuxLaptop => {
             try pollData(state);
             try sendData(state);
         },
-        .Simulation => {
+        .LinuxSimulator, .SimFuzzing => {
             try SimulationPollData(state);
             try SimulationSendData(state);
         },

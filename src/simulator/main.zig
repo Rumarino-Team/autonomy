@@ -1,10 +1,16 @@
+//! Simulator executable. This binary always runs the in-process MuJoCo world.
 const std = @import("std");
-const runtime = @import("runtime.zig");
-const missions = @import("mission/runtime_missions.zig");
-const Configuration = @import("../../Context.zig").Configuration;
+const context = @import("../Context.zig");
+const runtime = @import("../runtime/runtimev2.zig");
+const hydrus = @import("../robots/auvs/hydrus_auv.zig");
 
+const Configuration = context.Configuration;
 const simulator_enabled = @import("build_options").simulator;
 const Io = std.Io;
+
+comptime {
+    if (!simulator_enabled) @compileError("this executable always runs the simulator; build with -Dsimulator");
+}
 
 const Timer = struct {
     start_ns: i96,
@@ -23,10 +29,6 @@ const Timer = struct {
 
     pub fn elapsed(self: Timer, io: Io) i96 {
         return now(io) - self.start_ns;
-    }
-
-    pub fn expired(self: Timer, io: Io) bool {
-        return self.elapsed(io) >= self.budget_ns;
     }
 
     pub fn deadline(self: Timer) i96 {
@@ -50,14 +52,6 @@ fn applySimulationPacing(state: *runtime.State, init: std.process.Init) void {
 }
 
 pub fn main(init: std.process.Init) !void {
-    if (!simulator_enabled) {
-        std.log.err(
-            "the runtime simulator requires -Dsimulator",
-            .{},
-        );
-        return error.SimulatorNotBuilt;
-    }
-
     try run(init);
 }
 
@@ -80,15 +74,7 @@ pub fn parallel_fuzzing(init: std.process.Init) !void {
             @as(i96, budget_ns),
         });
     }
-    // Main thread also executes a mission.
     fuzzWorker(io, worker_count, budget_ns);
-    //TODO: Currently this doesnt work. If we enable multiple threads with the ir own opengl
-    // content if we set rendering to trut it will probably crash. We need to figure a way to 
-    //  chare the rendering context between  multiple threads.
-
-    //For now I would just not activate it  since I don't event know if I want to keep the raylib context
-    // I think I want to work directly with vulkan and the window manager instead.
-
     try group.await(io);
 }
 
@@ -97,19 +83,17 @@ fn fuzzWorker(
     id: usize,
     budget_ns: i96,
 ) void {
-    var arena = std.heap.ArenaAllocator.init(
-        std.heap.page_allocator,
-    );
+    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer arena.deinit();
 
     const allocator = arena.allocator();
-
     const state = allocator.create(runtime.State) catch |err| {
         std.log.err("Mission {d}: {s}", .{ id, @errorName(err) });
         return;
     };
     defer runtime.deinit(state);
 
+    hydrus.initState(state);
     runtime.init(state, allocator, io) catch |err| {
         std.log.err("Mission {d}: {s}", .{ id, @errorName(err) });
         return;
@@ -127,7 +111,7 @@ fn fuzzWorker(
         );
     }
 
-    missions.robosubMission(state) catch |err| {
+    runtime.run(state) catch |err| {
         std.log.err("Mission {d}: {s}", .{ id, @errorName(err) });
     };
 }
@@ -139,18 +123,15 @@ fn run(init: std.process.Init) !void {
     }
 
     const allocator = init.arena.allocator();
-
     const state = try allocator.create(runtime.State);
+    hydrus.initState(state);
     try runtime.init(state, allocator, init.io);
     defer runtime.deinit(state);
     applySimulationPacing(state, init);
 
-    std.log.info(
-        "runtime robosub: hydrus in robosub_course",
-        .{},
-    );
+    std.log.info("simulator robosub: hydrus in robosub_course", .{});
 
-    missions.robosubMission(state) catch |err| switch (err) {
+    runtime.run(state) catch |err| switch (err) {
         error.VisualizerClosed => {
             std.log.info("visualizer closed", .{});
         },
@@ -159,8 +140,6 @@ fn run(init: std.process.Init) !void {
 }
 
 test {
-    std.testing.refAllDecls(
-        @import("mission/runtime_missions.zig"),
-    );
-    _ = @import("perception/vio.zig");
+    std.testing.refAllDecls(@import("../autonomy/mission/missionv1.zig"));
+    _ = @import("../autonomy/perception/vio.zig");
 }
