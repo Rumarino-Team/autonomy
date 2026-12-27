@@ -31,8 +31,11 @@ pub fn wait(state: *State) !void {
     }
 }
 
-pub fn flush(_: *State) !void {
-    // TODO: Submit outgoing driver work after the runtime tick.
+pub fn flush(state: *State) !void {
+    switch (context.Configuration.platform) {
+        .LinuxJetson, .LinuxLaptop => try LinuxQueue.flush(state),
+        .LinuxSimulator, .SimFuzzing => {},
+    }
 }
 
 pub const Event = enum {
@@ -83,6 +86,12 @@ pub const LinuxQueue = struct {
     pub fn deinit(queue: *LinuxQueue) void {
         queue.ring.deinit();
         if (queue.timer) |fd| timer.close(fd);
+    }
+
+    /// Submits this tick's outgoing serial and UDP work after compute.
+    pub fn flush(state: *State) !void {
+        try micro.sendThrusters(state);
+        try networking.sendData(state);
     }
 
     pub fn wait(state: *State) !void {

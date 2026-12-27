@@ -79,7 +79,7 @@ fn collectIovecs(data: anytype) Iovecs(@TypeOf(data)) {
 }
 
 
-fn sendData(state : *const State) !void{
+pub fn sendData(state : *const State) !void{
     const socket = state.networking.socket orelse return;
     const data = TelemetrySendData.borrow(state);
     const vectors = collectIovecs(data);
@@ -143,7 +143,7 @@ pub fn Networking(state: *State) !void {
     switch (context.Configuration.platform) {
         .LinuxJetson, .LinuxLaptop => {
             try pollData(state);
-            try sendData(state);
+            // UDP telemetry is submitted from `AsyncWaitQueue.flush` after the tick.
         },
         .LinuxSimulator, .SimFuzzing => {
             try SimulationPollData(state);

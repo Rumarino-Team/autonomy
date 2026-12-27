@@ -85,7 +85,7 @@ pub fn deinit(state: *State) void {
 
 /// Sends this tick's thruster command and reads any firmware replies.
 /// If the previous command is still being written, this tick's command is skipped.
-fn sendThrusters(state: *State) !void {
+pub fn sendThrusters(state: *State) !void {
     const mc = &state.micro;
     const serial = if (mc.serial) |*open| open else return;
     try serial.progress(mc.io);
@@ -151,11 +151,9 @@ fn consumeReplyByte(mc: *MicroControllerContext, byte: u8) void {
 }
 
 pub fn MicroController(state: *State) !void {
-    switch (Configuration.platform) {
-        .LinuxJetson, .LinuxLaptop => try sendThrusters(state),
-        // SimulationWorldTick reads state.control.thrusters directly.
-        .LinuxSimulator, .SimFuzzing => {},
-    }
+    _ = state;
+    // Linux serial TX is submitted from `AsyncWaitQueue.flush` after the tick.
+    // SimulationWorldTick reads state.control.thrusters directly.
 }
 
 /// Framed serial messages use [u16 little-endian payload length][payload].
