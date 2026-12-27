@@ -111,8 +111,9 @@ fn fuzzWorker(
         );
     }
 
-    runtime.run(state) catch |err| {
-        std.log.err("Mission {d}: {s}", .{ id, @errorName(err) });
+    runtime.run(state, io) catch |err| switch (err) {
+        error.MissionExpired => {},
+        else => std.log.err("Mission {d}: {s}", .{ id, @errorName(err) }),
     };
 }
 
@@ -131,7 +132,7 @@ fn run(init: std.process.Init) !void {
 
     std.log.info("simulator robosub: hydrus in robosub_course", .{});
 
-    runtime.run(state) catch |err| switch (err) {
+    runtime.run(state, init.io) catch |err| switch (err) {
         error.VisualizerClosed => {
             std.log.info("visualizer closed", .{});
         },

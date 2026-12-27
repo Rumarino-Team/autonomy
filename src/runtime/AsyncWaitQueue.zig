@@ -3,6 +3,7 @@ const context = @import("../Context.zig");
 const sensors = @import("../drivers/camera/sensors.zig");
 const networking = @import("../drivers/networking/networking.zig");
 const micro = @import("../drivers/microcontroller/micro.zig");
+const timer = @import("../drivers/timer/timer.zig");
 const State = context.State;
 
 pub fn init(state: *State) !void {
@@ -68,20 +69,20 @@ pub const LinuxQueue = struct {
     armed: [count]bool = @splat(false),
 
     pub fn init(policy: WaitingPolicy) !LinuxQueue {
-        const timer = if (policy == .Timer) try startPeriodicTimer() else null;
+        const timer_fd = if (policy == .Timer) try timer.startPeriodic(std.time.ns_per_s / context.mission_hz) else null;
         errdefer {
-            if (timer) |fd| _ = linux.close(fd);
+            if (timer_fd) |fd| timer.close(fd);
         }
         return .{
             .ring = try linux.IoUring.init(16, 0),
-            .timer = timer,
+            .timer = timer_fd,
             .policy = policy,
         };
     }
 
     pub fn deinit(queue: *LinuxQueue) void {
         queue.ring.deinit();
-        if (queue.timer) |fd| _ = linux.close(fd);
+        if (queue.timer) |fd| timer.close(fd);
     }
 
     pub fn wait(state: *State) !void {
@@ -149,7 +150,7 @@ pub const LinuxQueue = struct {
         if (flags & mask == 0) return null;
 
         switch (event) {
-            .timer => return if (try readTimer(queue.timer.?)) .timer else null,
+            .timer => return if (try timer.read(queue.timer.?)) .timer else null,
             .camera, .right => return if (try sensors.acquireCamera(state)) .camera else null,
             .imu => return if (try sensors.acquireImu(state)) .imu else null,
             .udp_rx => networking.pollData(state) catch |err| switch (err) {
@@ -160,34 +161,5 @@ pub const LinuxQueue = struct {
             .micro_tx => if (state.micro.serial) |*serial| try serial.progress(state.micro.io),
         }
         return null;
-    }
-
-    fn startPeriodicTimer() !linux.fd_t {
-        const result = linux.timerfd_create(.MONOTONIC, .{ .NONBLOCK = true, .CLOEXEC = true });
-        if (linux.errno(result) != .SUCCESS) return error.TimerCreate;
-        const fd: linux.fd_t = @intCast(result);
-        errdefer _ = linux.close(fd);
-
-        const period_ns = std.time.ns_per_s / context.mission_hz;
-        const period: linux.timespec = .{
-            .sec = period_ns / std.time.ns_per_s,
-            .nsec = period_ns % std.time.ns_per_s,
-        };
-        const schedule: linux.itimerspec = .{ .it_value = period, .it_interval = period };
-        if (linux.errno(linux.timerfd_settime(fd, .{}, &schedule, null)) != .SUCCESS) return error.TimerArm;
-        return fd;
-    }
-
-    fn readTimer(fd: linux.fd_t) !bool {
-        var expirations: u64 = undefined;
-        while (true) {
-            const result = linux.read(fd, std.mem.asBytes(&expirations), @sizeOf(u64));
-            switch (linux.errno(result)) {
-                .SUCCESS => return result == @sizeOf(u64) and expirations != 0,
-                .INTR => continue,
-                .AGAIN => return false,
-                else => return error.TimerRead,
-            }
-        }
     }
 };

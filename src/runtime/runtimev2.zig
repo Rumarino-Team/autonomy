@@ -61,8 +61,19 @@ pub fn tick(state: *State) !void {
     try Visualize(state);
 }
 
-pub fn run(state: *State) !void {
+pub fn checkMissionDeadline(state: *State, io: std.Io) !void {
+    const deadline_ns = state.mission.deadline_ns;
+    if (deadline_ns == 0) return;
+    const now = std.Io.Clock.awake.now(io).toNanoseconds();
+    if (now >= deadline_ns) {
+        state.mission_exec.status = .expired;
+        return error.MissionExpired;
+    }
+}
+
+pub fn run(state: *State, io: std.Io) !void {
     while (state.mission_exec.status == .running) {
+        try checkMissionDeadline(state, io);
         try AsyncWaitQueue.wait(state);
         try tick(state);
         try AsyncWaitQueue.flush(state);
