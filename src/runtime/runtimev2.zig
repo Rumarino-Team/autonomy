@@ -51,7 +51,7 @@ pub fn deinit(state: *State) void {
     sim_world.SimulationWorldDeinit(state);
 }
 
-pub fn tick(state: *State) !void {
+pub fn ComputeTick(state: *State) !void {
     try Perception(state);
     try RunMission(state);
     try LocalPlanning(state);
@@ -60,7 +60,8 @@ pub fn tick(state: *State) !void {
     try Networking(state);
     try Visualize(state);
 }
-
+// TODO: There's something about this that I dont fully like. This is use for fuzzing but
+// ideally runtime should be fuzzing agnostic.
 pub fn checkMissionDeadline(state: *State, io: std.Io) !void {
     const deadline_ns = state.mission.deadline_ns;
     if (deadline_ns == 0) return;
@@ -72,10 +73,10 @@ pub fn checkMissionDeadline(state: *State, io: std.Io) !void {
 }
 
 pub fn run(state: *State, io: std.Io) !void {
-    while (state.mission_exec.status == .running) {
+    if(state.mission_exec.status == .running) {
         try checkMissionDeadline(state, io);
         try AsyncWaitQueue.wait(state);
-        try tick(state);
+        try ComputeTick(state);
         try AsyncWaitQueue.flush(state);
     }
 }

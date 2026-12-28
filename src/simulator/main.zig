@@ -1,4 +1,10 @@
 //! Simulator executable. This binary always runs the in-process MuJoCo world.
+//! 
+//! 
+//! 
+//! TODO: This file should only care about the fuzzing. Extreme fuzzing. Visualizer 
+//!         Ideally should import the fuzzer from here if we want to visualize the fuzzing process
+//! 
 const std = @import("std");
 const context = @import("../Context.zig");
 const runtime = @import("../runtime/runtimev2.zig");

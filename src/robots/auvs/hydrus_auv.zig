@@ -86,12 +86,12 @@ fn setAllocation(control: *ControlContext, comptime rows: []const Vector6) void 
     control.moment_directions = comptime math.ThrustDirections.fromTamMoments(rows) catch unreachable;
 }
 
-fn rowIsZero(row: Vector6) bool {
+fn rowIsZero(row: Vector6) bool {// TODO: WHY??
     inline for (0..6) |column| if (row[column] != 0) return false;
     return true;
 }
 
-fn assertRobot(
+fn assertRobot( // THIS IS OKAY but it would be nice if it is more readable
     comptime name: []const u8,
     comptime tam: []const Vector6,
     comptime odometry: OdometryPid,

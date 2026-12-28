@@ -12,8 +12,7 @@ const thruster_count = protocol.thruster_count;
 const command_timeout_ms = protocol.command_timeout_ms;
 const startup_delay_ms: u32 = 5000;
 
-const pulse_neutral_us: u16 = 1500;
-const pulse_delta_us: f32 = 100.0;
+const pulse_neutral_us: u16 = protocol.pulse_neutral_us;
 const servo_refresh_us: u16 = 20000;
 const servo_prescaler: u32 = 8;
 const servo_write_trim_us: u16 = 2;
@@ -57,7 +56,6 @@ var active_thruster_pulse: i8 = -1;
 
 var packet_buffer: [protocol.ThrusterCommand.size]u8 = undefined;
 var packet_length: u8 = 0;
-var expected_packet_length: u8 = 0;
 var last_valid_command_ms: u32 = 0;
 var received_command = false;
 var watchdog_tripped = false;
@@ -234,13 +232,6 @@ fn neutralizeThrusters() void {
     }
 }
 
-/// lroundf, halfway cases away from zero. thrust is already inside [-1, 1].
-fn roundPulseOffset(thrust: f32) i32 {
-    const scaled = pulse_delta_us * thrust;
-    if (scaled >= 0) return @intFromFloat(scaled + 0.5);
-    return @intFromFloat(scaled - 0.5);
-}
-
 fn applyThrusterPacket() void {
     const command = switch (protocol.ThrusterCommand.decode(&packet_buffer)) {
         .command => |command| command,
@@ -258,7 +249,7 @@ fn applyThrusterPacket() void {
 
     var index: u8 = 0;
     while (index < thruster_count) : (index += 1) {
-        const pulse: i32 = pulse_neutral_us + roundPulseOffset(command.thrust[index]);
+        const pulse: i32 = @as(i32, pulse_neutral_us) + command.delta_us[index];
         writeThrusterMicroseconds(index, @intCast(pulse));
     }
     last_valid_command_ms = millis();
@@ -287,22 +278,9 @@ fn consumeSerialByte(value: u8) void {
 
     packet_buffer[packet_length] = value;
     packet_length += 1;
-    if (packet_length == protocol.header_size) {
-        const count = packet_buffer[2];
-        if (count != thruster_count) {
-            neutralizeThrusters();
-            sendErrorPacket(.invalid_count, count);
-            packet_length = 0;
-            expected_packet_length = 0;
-            return;
-        }
-        expected_packet_length = protocol.ThrusterCommand.size;
-    }
-
-    if (expected_packet_length != 0 and packet_length == expected_packet_length) {
+    if (packet_length == protocol.ThrusterCommand.size) {
         applyThrusterPacket();
         packet_length = 0;
-        expected_packet_length = 0;
     }
 }
 
@@ -345,7 +323,6 @@ export fn main() callconv(.avr_gnu) noreturn {
         {
             neutralizeThrusters();
             packet_length = 0;
-            expected_packet_length = 0;
             watchdog_tripped = true;
             sendErrorPacket(.command_timeout, 0);
         }

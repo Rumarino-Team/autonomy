@@ -20,11 +20,11 @@ pub const MicroControllerContext = struct {
     /// Set once the firmware sends its ready packet after its startup delay.
     ready: bool = false,
     last_error: ?FirmwareError = null,
-    last_error_detail: u8 = 0,
-    sent_commands: u32 = 0,
+    debug_last_error_detail: u8 = 0,
+    debug_sent_commands: u32 = 0,
     /// Ticks whose command was skipped because the previous one was still being written.
-    skipped_commands: u32 = 0,
-    bad_replies: u32 = 0,
+    debug_skipped_commands: u32 = 0,
+    debug_bad_replies: u32 = 0,
 };
 
 
@@ -47,12 +47,14 @@ pub const ThrusterCommand = struct {
         return fromThrusters(state.control.thrusters[0..protocol.thruster_count]);
     }
 
-    /// Non-finite values become 0 and the rest are clamped to [-1, 1], so the firmware
-    /// never rejects the packet and neutralizes the thrusters because of one bad value.
+    /// Non-finite values become 0 and the rest are clamped to [-1, 1], then scaled
+    /// to signed PWM deltas so the firmware never rejects a host packet.
     pub fn fromThrusters(thrusters: *const [protocol.thruster_count]f64) ThrusterCommand {
         var packet: protocol.ThrusterCommand = undefined;
-        for (thrusters, &packet.thrust) |value, *thrust| {
-            thrust.* = if (std.math.isFinite(value)) @floatCast(std.math.clamp(value, protocol.command_min, protocol.command_max)) else 0;
+        const max_delta: f64 = @floatFromInt(protocol.pulse_max_delta_us);
+        for (thrusters, &packet.delta_us) |value, *delta| {
+            const thrust = if (std.math.isFinite(value)) std.math.clamp(value, -1.0, 1.0) else 0;
+            delta.* = @intFromFloat(@round(thrust * max_delta));
         }
         var command: ThrusterCommand = undefined;
         packet.encode(&command.bytes);
@@ -61,7 +63,7 @@ pub const ThrusterCommand = struct {
 };
 
 /// Opens the serial link when `config.serial_device` is set.
-/// Only Proteus has thruster firmware (src/arduino/sketches/Proteus).
+/// Only Proteus has thruster firmware (src/drivers/microcontroller/atmega.zig).
 pub fn init(state: *State, io: std.Io) !void {
     const mc = &state.micro;
     mc.io = io;
@@ -77,7 +79,7 @@ pub fn deinit(state: *State) void {
     const serial = if (mc.serial) |*open| open else return;
     if (!serial.busy() and !serial.tx_failed) {
         const neutral = ThrusterCommand.fromThrusters(&@splat(0));
-        writeAllBlocking(serial.file, &neutral.bytes) catch {};
+        serial.sendRaw(mc.io, &neutral.bytes) catch {};
     }
     serial.close(mc.io);
     mc.serial = null;
@@ -237,25 +239,6 @@ pub const SerialDriver = struct {
         }
     }
 
-    /// Blocking send: the caller must keep the payload unchanged until return.
-    /// Writes the prefix and then the payload directly; the TX buffer is not used.
-    /// Waits for kernel acceptance, not for physical UART drain. This Linux
-    /// path uses poll/write directly and does not use std.Io cancellation.
-    /// A stalled port has a 1000 ms readiness-wait timeout, not a total deadline.
-    /// Never interleave with a pending non-blocking message.
-    pub fn sendBlocking(self: *SerialDriver, payload: []const u8) !void {
-        if (self.tx_failed) return error.StreamDesynchronized;
-        if (self.busy()) return error.WouldBlock;
-        const frame_len = try serialFrameSize(payload.len);
-        var prefix: [2]u8 = undefined;
-        std.mem.writeInt(u16, &prefix, @intCast(frame_len - 2), .little);
-        // Conservatively poison TX on any write failure: the receiver
-        // might already have received an incomplete frame.
-        errdefer self.tx_failed = true;
-        try writeAllBlocking(self.file, &prefix);
-        try writeAllBlocking(self.file, payload);
-    }
-
     /// Read at most one prefix and one body segment. Return true only after a
     /// complete frame was copied into `destination`, whose length is the expected
     /// payload length. Keep the same length while receiving a partial frame.
@@ -327,44 +310,9 @@ pub const SerialDriver = struct {
 };
 
 /// Required caller-owned storage for non-blocking TX or RX.
-/// `sendBlocking` can use a zero-length TX buffer instead.
 pub fn serialFrameSize(payload_len: usize) !usize {
     if (payload_len == 0 or payload_len > 65535) return error.MessageTooLarge;
     return payload_len + 2;
-}
-
-/// Linux nonblocking fd + readiness wait. No intermediate payload copy.
-fn writeAllBlocking(file: std.Io.File, bytes: []const u8) !void {
-    if (comptime builtin.os.tag != .linux) return error.SerialUnsupported;
-    const linux = std.os.linux;
-    var pos: usize = 0;
-    while (pos < bytes.len) {
-        const rc = linux.write(file.handle, bytes[pos..].ptr, bytes.len - pos);
-        switch (linux.errno(rc)) {
-            .SUCCESS => {
-                if (rc == 0) return error.BrokenPipe;
-                if (rc > bytes.len - pos) return error.InvalidDriverResult;
-                pos += rc;
-            },
-            .INTR => return error.Interrupted,
-            .AGAIN => {
-                var fds = [_]linux.pollfd{.{ .fd = file.handle, .events = linux.POLL.OUT, .revents = 0 }};
-                const ready = linux.poll(&fds, fds.len, 1000);
-                switch (linux.errno(ready)) {
-                    .SUCCESS => {
-                        if (ready == 0) return error.Timeout;
-                        if (fds[0].revents & (linux.POLL.ERR | linux.POLL.HUP | linux.POLL.NVAL) != 0)
-                            return error.BrokenPipe;
-                        if (fds[0].revents & linux.POLL.OUT == 0) return error.Unexpected;
-                    },
-                    .INTR => return error.Interrupted,
-                    else => return error.SerialWriteFailed,
-                }
-            },
-            .PIPE, .IO => return error.BrokenPipe,
-            else => return error.SerialWriteFailed,
-        }
-    }
 }
 
 fn temporary(err: anyerror) bool {

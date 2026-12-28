@@ -1106,7 +1106,7 @@ pub fn ReceiveSensor(state: *State) !void {
             try captureV4l2Frame(&state.sensor, v4l2);
             state.sensor.imu_ok = false;
         },
-        .Simulation => |*sim| {
+        .Simulation => |*sim| { // TODO: The simulation option should not be in here but at the wait level 
             if (comptime !simulator_enabled) return error.SimulatorNotBuilt;
             state.sensor.imu_buffer.reset();
             try captureSimulationEnabled(sim, &state.simulator);

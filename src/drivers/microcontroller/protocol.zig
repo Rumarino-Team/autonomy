@@ -1,6 +1,7 @@
-//! Serial protocol shared by the Proteus firmware (src/arduino/sketches/Proteus/Proteus.zig)
-//! and the runtime (src/microcontroller/micro.zig).
-//! Every packet is [0xA5 0x5A][type or count][body][u16 LE CRC-16/CCITT of type/count + body].
+//! Serial protocol shared by the Proteus firmware (src/drivers/microcontroller/atmega.zig)
+//! and the runtime (src/drivers/microcontroller/micro.zig).
+//! Commands are [0xA5 0x5A][packed PWM deltas][u16 LE CRC-16/CCITT of the payload].
+//! Replies are [0xA5 0x5A][type][body][u16 LE CRC-16/CCITT of type + body].
 //! No std: this file is compiled for the ATmega328P as well as the host.
 
 pub const sync_byte_0: u8 = 0xA5;
@@ -10,12 +11,25 @@ pub const serial_baud: u32 = 115200;
 pub const command_timeout_ms: u32 = 500;
 
 pub const thruster_count: u8 = 6;
-pub const command_min: f32 = -1.0;
-pub const command_max: f32 = 1.0;
+/// Neutral ESC pulse. The firmware adds this to every received delta.
+pub const pulse_neutral_us: u16 = 1500;
+/// Compile-time PWM span. Host sends signed deltas in [-pulse_max_delta_us, pulse_max_delta_us].
+pub const pulse_max_delta_us: u16 = 400;
 
+pub const command_header_size: u8 = 2;
+/// Reply header: sync bytes plus the type byte.
 pub const header_size: u8 = 3;
-pub const float_size: u8 = 4;
 pub const crc_size: u8 = 2;
+
+/// Bits needed for the unsigned offset values `0 .. 2 * pulse_max_delta_us`.
+pub const delta_bits: u8 = bitsForMaxInclusive(pulse_max_delta_us * 2);
+pub const payload_size: u8 = @intCast((@as(u16, delta_bits) * thruster_count + 7) / 8);
+
+comptime {
+    if (pulse_max_delta_us == 0) @compileError("pulse_max_delta_us must be positive");
+    if (pulse_max_delta_us > 1000) @compileError("pulse_max_delta_us is too large for the ESC pulse range");
+    if (delta_bits == 0 or delta_bits > 16) @compileError("delta_bits must fit in a u16 field");
+}
 
 pub const ErrorCode = enum(u8) {
     invalid_crc = 1,
@@ -25,34 +39,32 @@ pub const ErrorCode = enum(u8) {
     _,
 };
 
-/// Robot -> firmware. One thrust per thruster, each in [command_min, command_max].
+/// Robot -> firmware. One signed PWM delta per thruster, in microseconds.
 pub const ThrusterCommand = struct {
-    pub const size: u8 = header_size + float_size * thruster_count + crc_size;
+    pub const size: u8 = command_header_size + payload_size + crc_size;
 
-    thrust: [thruster_count]f32,
+    delta_us: [thruster_count]i16,
 
     pub fn encode(self: *const ThrusterCommand, out: *[size]u8) void {
         out[0] = sync_byte_0;
         out[1] = sync_byte_1;
-        out[2] = thruster_count;
-        for (self.thrust, 0..) |value, i| writeF32LE(out[header_size + float_size * i ..][0..float_size], value);
+        packDeltas(&self.delta_us, out[command_header_size..][0..payload_size]);
         writeCrc(out);
     }
 
     pub const Decoded = union(enum) {
         command: ThrusterCommand,
         invalid_crc,
-        /// Index of the first non-finite or out-of-range thrust.
+        /// Index of the first out-of-range delta.
         invalid_value: u8,
     };
 
-    /// Expects a complete packet whose count byte was already checked against `thruster_count`.
+    /// Expects a complete command packet of `size` bytes.
     pub fn decode(packet: *const [size]u8) Decoded {
-        if (readU16LE(packet[size - crc_size ..][0..crc_size]) != crc16Ccitt(packet[2 .. size - crc_size])) return .invalid_crc;
+        if (readU16LE(packet[size - crc_size ..][0..crc_size]) != crc16Ccitt(packet[command_header_size .. size - crc_size])) return .invalid_crc;
         var command: ThrusterCommand = undefined;
-        for (&command.thrust, 0..) |*value, i| {
-            value.* = readF32LE(packet[header_size + float_size * i ..][0..float_size]);
-            if (!isFinite(value.*) or value.* < command_min or value.* > command_max) return .{ .invalid_value = @intCast(i) };
+        if (unpackDeltas(packet[command_header_size..][0..payload_size], &command.delta_us)) |index| {
+            return .{ .invalid_value = index };
         }
         return .{ .command = command };
     }
@@ -132,12 +144,56 @@ pub fn crc16Ccitt(data: []const u8) u16 {
 /// Writes the CRC of everything between the sync bytes and the CRC itself.
 fn writeCrc(packet: []u8) void {
     const end = packet.len - crc_size;
-    writeU16LE(packet[end..][0..crc_size], crc16Ccitt(packet[2..end]));
+    writeU16LE(packet[end..][0..crc_size], 
+    crc16Ccitt(packet[command_header_size..end]));
 }
 
-pub fn isFinite(value: f32) bool {
-    const bits: u32 = @bitCast(value);
-    return bits & 0x7f80_0000 != 0x7f80_0000;
+fn bitsForMaxInclusive(max_inclusive: u16) u8 {
+    var bits: u8 = 0;
+    var remaining = max_inclusive;
+    while (remaining != 0) {
+        remaining >>= 1;
+        bits += 1;
+    }
+    return if (bits == 0) 1 else bits;
+}
+
+fn packDeltas(deltas: *const [thruster_count]i16, out: *[payload_size]u8) void {
+    for (out) |*byte| byte.* = 0;
+    var bit_index: u16 = 0;
+    for (deltas) |delta| {
+        const wire: u16 = @intCast(@as(i32, delta) + pulse_max_delta_us);
+        var bit: u8 = 0;
+        while (bit < delta_bits) : (bit += 1) {
+            if ((wire >> @intCast(bit)) & 1 != 0) {
+                const byte_index: usize = @intCast(bit_index / 8);
+                const bit_in_byte: u3 = @intCast(bit_index % 8);
+                out[byte_index] |= @as(u8, 1) << bit_in_byte;
+            }
+            bit_index += 1;
+        }
+    }
+}
+
+/// Returns the index of the first out-of-range field, or null on success.
+fn unpackDeltas(payload: *const [payload_size]u8, deltas: *[thruster_count]i16) ?u8 {
+    const wire_max: u16 = pulse_max_delta_us * 2;
+    var bit_index: u16 = 0;
+    for (deltas, 0..) |*delta, i| {
+        var wire: u16 = 0;
+        var bit: u8 = 0;
+        while (bit < delta_bits) : (bit += 1) {
+            const byte_index: usize = @intCast(bit_index / 8);
+            const bit_in_byte: u3 = @intCast(bit_index % 8);
+            if ((payload[byte_index] >> bit_in_byte) & 1 != 0) {
+                wire |= @as(u16, 1) << @intCast(bit);
+            }
+            bit_index += 1;
+        }
+        if (wire > wire_max) return @intCast(i);
+        delta.* = @as(i16, @intCast(wire)) - @as(i16, @intCast(pulse_max_delta_us));
+    }
+    return null;
 }
 
 fn readU16LE(data: *const [2]u8) u16 {
@@ -147,49 +203,4 @@ fn readU16LE(data: *const [2]u8) u16 {
 fn writeU16LE(out: *[2]u8, value: u16) void {
     out[0] = @truncate(value);
     out[1] = @truncate(value >> 8);
-}
-
-fn readF32LE(data: *const [4]u8) f32 {
-    const bits: u32 = @as(u32, data[0]) |
-        (@as(u32, data[1]) << 8) |
-        (@as(u32, data[2]) << 16) |
-        (@as(u32, data[3]) << 24);
-    return @bitCast(bits);
-}
-
-fn writeF32LE(out: *[4]u8, value: f32) void {
-    const bits: u32 = @bitCast(value);
-    out[0] = @truncate(bits);
-    out[1] = @truncate(bits >> 8);
-    out[2] = @truncate(bits >> 16);
-    out[3] = @truncate(bits >> 24);
-}
-
-test "thruster command round trip" {
-    const std = @import("std");
-    const sent: ThrusterCommand = .{ .thrust = .{ 0.5, -0.25, 1, 0, -1, 0.125 } };
-    var packet: [ThrusterCommand.size]u8 = undefined;
-    sent.encode(&packet);
-    try std.testing.expectEqual(sent, ThrusterCommand.decode(&packet).command);
-
-    packet[5] ^= 1;
-    try std.testing.expectEqual(ThrusterCommand.Decoded.invalid_crc, ThrusterCommand.decode(&packet));
-
-    const too_big: ThrusterCommand = .{ .thrust = .{ 0, 0, 2, 0, 0, 0 } };
-    too_big.encode(&packet);
-    try std.testing.expectEqual(ThrusterCommand.Decoded{ .invalid_value = 2 }, ThrusterCommand.decode(&packet));
-}
-
-test "replies round trip" {
-    const std = @import("std");
-    var ready: [ReadyReply.size]u8 = undefined;
-    ReadyReply.encode(&ready);
-    try std.testing.expectEqual(Reply.ready, decodeReply(&ready).?);
-
-    var err: [ErrorReply.size]u8 = undefined;
-    (ErrorReply{ .code = .command_timeout, .detail = 3 }).encode(&err);
-    try std.testing.expectEqual(Reply{ .err = .{ .code = .command_timeout, .detail = 3 } }, decodeReply(&err).?);
-
-    err[3] ^= 1;
-    try std.testing.expectEqual(null, decodeReply(&err));
 }

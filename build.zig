@@ -147,7 +147,7 @@ pub fn build(b: *std.Build) !void {
     test_step.dependOn(&run_exe_tests.step);
 
     const protocol_tests = b.addTest(.{ .root_module = b.createModule(.{
-        .root_source_file = b.path("src/microcontroller/protocol.zig"),
+        .root_source_file = b.path("src/drivers/microcontroller/protocol.zig"),
         .target = target,
         .optimize = optimize,
     }) });
@@ -216,7 +216,7 @@ pub fn build(b: *std.Build) !void {
         .name = "proteus",
         .use_llvm = true,
         .root_module = b.createModule(.{
-            .root_source_file = b.path("src/arduino/sketches/Proteus/Proteus.zig"),
+            .root_source_file = b.path("src/drivers/microcontroller/atmega.zig"),
             .target = proteus_target,
             .optimize = .ReleaseSmall,
             .single_threaded = true,
@@ -225,7 +225,7 @@ pub fn build(b: *std.Build) !void {
             .pic = false,
             .imports = &.{.{
                 .name = "proteus_protocol",
-                .module = b.createModule(.{ .root_source_file = b.path("src/microcontroller/protocol.zig") }),
+                .module = b.createModule(.{ .root_source_file = b.path("src/drivers/microcontroller/protocol.zig") }),
             }},
         }),
     });

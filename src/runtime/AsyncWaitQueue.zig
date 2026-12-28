@@ -24,9 +24,9 @@ pub fn wait(state: *State) !void {
         .LinuxJetson, .LinuxLaptop => try LinuxQueue.wait(state),
         .LinuxSimulator, .SimFuzzing => {
             const simulation = @import("../simulator/SimulationWorld.zig");
-            try simulation.SimulationWorldTick(state);
-            try sensors.ReceiveSensor(state);
-            sensors.consumeImu(state);
+            try simulation.SimulationWorldTick(state);// TODO : This defenitly should not be here
+            try sensors.ReceiveSensor(state);// TODO: This is very confusing is not clear what its happening at first glance we need to refactor this
+            sensors.consumeImu(state); // TODO: Same thing here
         },
     }
 }
