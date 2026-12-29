@@ -3,7 +3,7 @@ const context = @import("../../Context.zig");
 const State = context.State;
 const Configuration = context.Configuration;
 const protocol = @import("protocol.zig");
-const serial = @import("../serial/serial.zig").backend;
+const serial = @import("../serial/linux.zig");
 
 /// Serial link with the thruster microcontroller. `serial` is null when no device is configured.
 pub const MicroControllerContext = struct {
