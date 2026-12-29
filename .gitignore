@@ -22,3 +22,5 @@ zig-pkg/
 vendor/nn/yolo.c
 vendor/nn/stereo.c
 *json
+
+tutorials

@@ -38,7 +38,7 @@ pub fn build(b: *std.Build) !void {
     if (v4l2_capture) {
         exe.root_module.link_libc = true;
         const v4l2_c = b.addTranslateC(.{
-            .root_source_file = b.path("src/sensors/v4l2.h"),
+            .root_source_file = b.path("src/drivers/camera/v4l2.h"),
             .target = target,
             .optimize = optimize,
             .link_libc = true,

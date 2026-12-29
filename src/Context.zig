@@ -41,9 +41,13 @@ pub const PlatformType = enum {
 const controller = @import("autonomy/controller/controller.zig");
 const perception = @import("autonomy/perception/perception.zig");
 const mission = @import("autonomy/mission/missionv1.zig");
-const sensors = @import("drivers/camera/sensors.zig");
-const micro = @import("drivers/microcontroller/micro.zig");
-const networking = @import("drivers/networking/networking.zig");
+const drivers = if (build.simulator)
+    @import("drivers/SimulatedDrivers.zig")
+else
+    @import("drivers/LinuxDrivers.zig");
+const sensor_types = @import("drivers/sensors.zig");
+const micro = drivers.micro;
+const networking = drivers.networking;
 const visualizer = @import("visualizer/visualizer.zig");
 const simulator = if (build.simulator) @import("simulator/SimulationWorld.zig") else struct {};
 
@@ -85,7 +89,7 @@ pub const State = struct {
     visualizer: visualizer.VisualizerContext, // TODO: We need to specialize this in Comptime
     networking: networking.NetworkingContext,
     micro: micro.MicroControllerContext,
-    sensor: sensors.SensorContext,
+    sensor: sensor_types.SensorContext,
     control: controller.ControlContext,
     perception: perception.PerceptionContext,
     mission: mission.MissionContext,

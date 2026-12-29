@@ -1,12 +1,17 @@
 const std = @import("std");
 const context = @import("../Context.zig");
-const sensors = @import("../drivers/camera/sensors.zig");
+const build = @import("build_options");
+const drivers = if (build.simulator)
+    @import("../drivers/SimulatedDrivers.zig")
+else
+    @import("../drivers/LinuxDrivers.zig");
+const sensors = drivers.sensors;
 const perception = @import("../autonomy/perception/perception.zig");
 const planning = @import("../autonomy/planning/planning.zig");
 const controller = @import("../autonomy/controller/controller.zig");
 const mission = @import("../autonomy/mission/missionv1.zig");
-const micro = @import("../drivers/microcontroller/micro.zig");
-const networking = @import("../drivers/networking/networking.zig");
+const micro = drivers.micro;
+const networking = drivers.networking;
 const visualizer = @import("../visualizer/visualizer.zig");
 const sim_world = @import("../simulator/SimulationWorld.zig");
 

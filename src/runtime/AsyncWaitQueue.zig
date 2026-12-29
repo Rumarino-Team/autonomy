@@ -1,9 +1,14 @@
 const std = @import("std");
 const context = @import("../Context.zig");
-const sensors = @import("../drivers/camera/sensors.zig");
-const networking = @import("../drivers/networking/networking.zig");
-const micro = @import("../drivers/microcontroller/micro.zig");
-const timer = @import("../drivers/timer/timer.zig");
+const build = @import("build_options");
+const drivers = if (build.simulator)
+    @import("../drivers/SimulatedDrivers.zig")
+else
+    @import("../drivers/LinuxDrivers.zig");
+const sensors = drivers.sensors;
+const networking = drivers.networking;
+const micro = drivers.micro;
+const timer = if (build.simulator) struct {} else drivers.timer;
 const State = context.State;
 
 pub fn init(state: *State) !void {

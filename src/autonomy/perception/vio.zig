@@ -2,7 +2,7 @@
 // ALGORITHM NEEDS REVISION 
 const std = @import("std");
 const math = @import("../../math.zig");
-const sensors = @import("../../drivers/camera/sensors.zig");
+const sensors = @import("../../drivers/sensors.zig");
 
 pub const Vector2f = math.Vector2f;
 pub const Vector3f = math.Vector3f;
