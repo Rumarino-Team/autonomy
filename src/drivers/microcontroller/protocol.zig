@@ -1,5 +1,5 @@
-//! Serial protocol shared by the Proteus firmware (src/drivers/microcontroller/atmega.zig)
-//! and the runtime (src/drivers/microcontroller/micro.zig).
+//! Serial protocol shared by the ATmega328P runtime (src/runtime/mcu_runtime.zig)
+//! and the Linux runtime (src/drivers/microcontroller/micro.zig).
 //! Commands are [0xA5 0x5A][packed PWM deltas][u16 LE CRC-16/CCITT of the payload].
 //! Replies are [0xA5 0x5A][type][body][u16 LE CRC-16/CCITT of type + body].
 //! No std: this file is compiled for the ATmega328P as well as the host.

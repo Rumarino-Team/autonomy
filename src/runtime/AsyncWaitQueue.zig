@@ -135,9 +135,9 @@ pub const LinuxQueue = struct {
         if (state.networking.socket) |socket| {
             try queue.arm(.udp_rx, socket.handle, linux.POLL.IN);
         }
-        if (state.micro.serial) |*serial| {
-            try queue.arm(.micro_rx, serial.file.handle, linux.POLL.IN);
-            if (serial.busy()) try queue.arm(.micro_tx, serial.file.handle, linux.POLL.OUT);
+        if (micro.pollHandle(state)) |handle| {
+            try queue.arm(.micro_rx, handle, linux.POLL.IN);
+            if (micro.txBusy(state)) try queue.arm(.micro_tx, handle, linux.POLL.OUT);
         }
     }
 
@@ -167,7 +167,7 @@ pub const LinuxQueue = struct {
                 else => return err,
             },
             .micro_rx => try micro.pollReply(state),
-            .micro_tx => if (state.micro.serial) |*serial| try serial.progress(state.micro.io),
+            .micro_tx => try micro.progressTx(state),
         }
         return null;
     }

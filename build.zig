@@ -216,7 +216,7 @@ pub fn build(b: *std.Build) !void {
         .name = "proteus",
         .use_llvm = true,
         .root_module = b.createModule(.{
-            .root_source_file = b.path("src/drivers/microcontroller/atmega.zig"),
+            .root_source_file = b.path("src/mcu_main.zig"),
             .target = proteus_target,
             .optimize = .ReleaseSmall,
             .single_threaded = true,
