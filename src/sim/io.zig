@@ -328,10 +328,6 @@ pub const sensors = struct {
         sensor.imu_ok = true;
     }
 
-    pub fn consumeImu(sensor: *Sensor) void {
-        sensor_types.consumeImu(sensor);
-    }
-
     pub fn ReceiveSensor(sensor: *Sensor, world: *const SimSession) !void {
         sensor.imu_buffer.reset();
         try captureSimulation(&sensor.data, world);

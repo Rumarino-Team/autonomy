@@ -129,13 +129,3 @@ pub const Sample = struct {
     image_bytes_len: usize = 0,
     ground_truth: GroundTruth = .{},
 };
-
-pub fn consumeImu(sensor: anytype) void {
-    const samples = sensor.imu_buffer.measurements();
-
-    sensor.imu_ok = samples.len != 0;
-
-    if (!sensor.imu_ok) return;
-
-    sensor.imu = samples[samples.len - 1];
-}

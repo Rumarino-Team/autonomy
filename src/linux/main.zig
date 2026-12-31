@@ -9,6 +9,8 @@ pub fn main(init: std.process.Init) !void {
     defer runtime.deinit(&state);
 
     std.log.info("linux runtime: hydrus", .{});
-
+    
+    while(true){
     try runtime.run(&state, init.io);
+    }
 }

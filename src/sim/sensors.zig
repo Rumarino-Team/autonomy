@@ -8,7 +8,6 @@ pub const ImuSample = shared.ImuSample;
 pub const ImuBuffer = shared.ImuBuffer;
 pub const ImageFrame = shared.ImageFrame;
 pub const GroundTruth = shared.GroundTruth;
-pub const consumeImu = shared.consumeImu;
 
 pub const SensorSimulatedData = struct {
     timestamp_ns: u64 = 0,

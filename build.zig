@@ -1,4 +1,5 @@
 const std = @import("std");
+const mujoco_build = @import("build/mujoco.zig");
 
 pub fn build(b: *std.Build) !void {
     const target = b.standardTargetOptions(.{});
@@ -49,64 +50,10 @@ pub fn build(b: *std.Build) !void {
         });
         exe.root_module.addImport("v4l2_c", v4l2_c.createModule());
     }
-    var mujoco_build_step: ?*std.Build.Step = null;
+    var mujoco: ?mujoco_build.Mujoco = null;
     if (simulator) {
-        const cmake_configure = b.addSystemCommand(&.{
-            "cmake",
-            "-S",
-            "vendor/mujoco",
-            "-B",
-            "vendor/mujoco/build",
-            "-DMUJOCO_BUILD_EXAMPLES=OFF",
-            "-DMUJOCO_BUILD_SIMULATE=OFF",
-            "-DMUJOCO_BUILD_STUDIO=OFF",
-            "-DMUJOCO_BUILD_TESTS=OFF",
-            "-DMUJOCO_TEST_PYTHON_UTIL=OFF",
-        });
-        const host_os = b.graph.host.result.os.tag;
-        if (host_os == .windows) {
-            cmake_configure.addArgs(&.{
-                "-G",
-                "Ninja",
-                "-DCMAKE_TOOLCHAIN_FILE=cmake/zig-gnu-windows.cmake",
-                "-DCMAKE_BUILD_TYPE=Debug",
-                "-DCMAKE_CXX_FLAGS=-Wno-error=format",
-            });
-        }
-        const cmake_build = b.addSystemCommand(&.{
-            "cmake",
-            "--build",
-            "vendor/mujoco/build",
-            "--target",
-            "mujoco",
-            "--parallel",
-        });
-        cmake_build.step.dependOn(&cmake_configure.step);
-        mujoco_build_step = &cmake_build.step;
-
-        const headers = b.path("vendor/mujoco/include");
-        const mujoco_c = b.addTranslateC(.{
-            .root_source_file = b.path("vendor/mujoco/include/mujoco/mujoco.h"),
-            .target = target,
-            .optimize = optimize,
-        });
-        mujoco_c.addIncludePath(headers);
-        const mujoco_module = mujoco_c.createModule();
-        exe.root_module.addImport("mujoco_c", mujoco_module);
-        if (host_os == .windows) {
-            const import_lib = b.path("vendor/mujoco/build/lib/libmujoco.dll.a");
-            exe.root_module.addObjectFile(import_lib);
-            const dll = b.path("vendor/mujoco/build/bin/libmujoco.dll");
-            const install_dll = b.addInstallFileWithDir(dll, .bin, "libmujoco.dll");
-            install_dll.step.dependOn(mujoco_build_step.?);
-            b.getInstallStep().dependOn(&install_dll.step);
-        } else {
-            const library = b.path("vendor/mujoco/build/lib/libmujoco.so");
-            exe.root_module.addObjectFile(library);
-            exe.root_module.addRPath(library.dirname());
-            exe.root_module.addRPathSpecial("$ORIGIN/../../vendor/mujoco/build/lib");
-        }
-        exe.step.dependOn(mujoco_build_step.?);
+        mujoco = try mujoco_build.create(b, target, optimize);
+        mujoco.?.link(exe.root_module);
     }
 
     exe.root_module.link_libc = true;
@@ -139,10 +86,8 @@ pub fn build(b: *std.Build) !void {
     });
     test_module.addIncludePath(b.path("include"));
     for (exe.root_module.import_table.keys(), exe.root_module.import_table.values()) |name, module| test_module.addImport(name, module);
-    for (exe.root_module.link_objects.items) |object| if (object == .static_path) try test_module.link_objects.append(b.allocator, object);
-    for (exe.root_module.rpaths.items) |path| try test_module.rpaths.append(b.allocator, path);
+    if (mujoco) |built| built.link(test_module);
     const exe_tests = b.addTest(.{ .root_module = test_module });
-    if (mujoco_build_step) |step| exe_tests.step.dependOn(step);
 
     const run_exe_tests = b.addRunArtifact(exe_tests);
 
@@ -158,40 +103,40 @@ pub fn build(b: *std.Build) !void {
     const run_protocol_tests = b.addRunArtifact(protocol_tests);
     test_step.dependOn(&run_protocol_tests.step);
 
-    const runtime_module = b.createModule(.{
-        .root_source_file = b.path("src/runtime.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-    });
-    runtime_module.addOptions("build_options", build_options);
-    runtime_module.addIncludePath(b.path("include"));
-    if (exe.root_module.import_table.get("v4l2_c")) |v4l2_module| runtime_module.addImport("v4l2_c", v4l2_module);
-    if (simulator) {
-        if (exe.root_module.import_table.get("mujoco_c")) |mujoco_module| {
-            runtime_module.addImport("mujoco_c", mujoco_module);
-            for (exe.root_module.link_objects.items) |object| {
-                if (object == .static_path) try runtime_module.link_objects.append(b.allocator, object);
-            }
-            for (exe.root_module.rpaths.items) |path| try runtime_module.rpaths.append(b.allocator, path);
+    const have_runtimev2 = blk: {
+        std.Io.Dir.cwd().access(b.graph.io, "src/runtime.zig", .{}) catch break :blk false;
+        std.Io.Dir.cwd().access(b.graph.io, "tests/runtimev2_test.zig", .{}) catch break :blk false;
+        break :blk true;
+    };
+    if (have_runtimev2) {
+        const runtime_module = b.createModule(.{
+            .root_source_file = b.path("src/runtime.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        });
+        runtime_module.addOptions("build_options", build_options);
+        runtime_module.addIncludePath(b.path("include"));
+        if (exe.root_module.import_table.get("v4l2_c")) |v4l2_module| runtime_module.addImport("v4l2_c", v4l2_module);
+        if (simulator) {
+            if (mujoco) |built| built.link(runtime_module);
+            runtime_module.addImport("raylib", raylib);
+            runtime_module.linkLibrary(raylib_artifact);
         }
-        runtime_module.addImport("raylib", raylib);
-        runtime_module.linkLibrary(raylib_artifact);
+        const runtimev2_test_mod = b.createModule(.{
+            .root_source_file = b.path("tests/runtimev2_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        });
+        runtimev2_test_mod.addImport("runtime", runtime_module);
+        runtimev2_test_mod.addImport("build_options", runtime_module.import_table.get("build_options").?);
+        const runtimev2_tests = b.addTest(.{ .root_module = runtimev2_test_mod });
+        const run_runtimev2_tests = b.addRunArtifact(runtimev2_tests);
+        test_step.dependOn(&run_runtimev2_tests.step);
+        const runtimev2_test_step = b.step("runtimev2-test", "Compile and run runtime v2 module smoke test");
+        runtimev2_test_step.dependOn(&run_runtimev2_tests.step);
     }
-    const runtimev2_test_mod = b.createModule(.{
-        .root_source_file = b.path("tests/runtimev2_test.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-    });
-    runtimev2_test_mod.addImport("runtime", runtime_module);
-    runtimev2_test_mod.addImport("build_options", runtime_module.import_table.get("build_options").?);
-    const runtimev2_tests = b.addTest(.{ .root_module = runtimev2_test_mod });
-    if (mujoco_build_step) |step| runtimev2_tests.step.dependOn(step);
-    const run_runtimev2_tests = b.addRunArtifact(runtimev2_tests);
-    test_step.dependOn(&run_runtimev2_tests.step);
-    const runtimev2_test_step = b.step("runtimev2-test", "Compile and run runtime v2 module smoke test");
-    runtimev2_test_step.dependOn(&run_runtimev2_tests.step);
 
     if (viewer_gstreamer) {
         const rtp_test_mod = b.createModule(.{

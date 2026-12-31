@@ -10,7 +10,9 @@ pub fn deinit(_: *State) void {}
 
 pub fn wait(state: *State) !void {
     try sensors.ReceiveSensor(&state.sensor, &state.recording);
-    sensors.consumeImu(&state.sensor);
+    const samples = state.sensor.imu_buffer.measurements();
+    state.sensor.imu_ok = samples.len != 0;
+    if (state.sensor.imu_ok) state.sensor.imu = samples[samples.len - 1];
 }
 
 pub fn flush(_: *State) !void {}

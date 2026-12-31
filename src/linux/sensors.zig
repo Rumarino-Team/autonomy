@@ -8,7 +8,6 @@ pub const ImageFrame = shared.ImageFrame;
 pub const PixelFormat = shared.PixelFormat;
 pub const Sample = shared.Sample;
 pub const max_rgb_bytes = shared.max_rgb_bytes;
-pub const consumeImu = shared.consumeImu;
 
 pub const CapturedFrame = struct {
     index: u32,

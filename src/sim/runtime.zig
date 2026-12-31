@@ -1,7 +1,6 @@
 const std = @import("std");
 const sim_context = @import("Context.zig");
 const drivers = @import("io.zig");
-const WaitQueue = @import("WaitQueue.zig");
 const sensors = drivers.sensors;
 const perception = @import("../autonomy/perception/perception.zig");
 const planning = @import("../autonomy/planning/planning.zig");
@@ -21,13 +20,11 @@ pub fn init(state: *State, allocator: std.mem.Allocator, io: std.Io) !void {
     try mission.startMission(&state.mission, &state.mission_exec, Configuration.missions);
     try sensors.init(&state.sensor, &state.simulator);
     errdefer sensors.deinit(&state.sensor, state.simulator.allocator);
-    try visualizer.init(&state.visualizer, &state.simulator, allocator);
-    try WaitQueue.init(state);
+    // try visualizer.init(&state.visualizer, &state.simulator, allocator);
 }
 
 pub fn deinit(state: *State) void {
-    WaitQueue.deinit(state);
-    visualizer.deinit(&state.visualizer);
+    // visualizer.deinit(&state.visualizer);
     sensors.deinit(&state.sensor, state.simulator.allocator);
     sim_world.SimulationWorldDeinit(&state.simulator);
 }
@@ -37,7 +34,8 @@ pub fn ComputeTick(state: *State) !void {
     try mission.RunMission(&state.mission, &state.mission_exec, &state.perception, &state.control);
     try planning.LocalPlanning(&state.planning, &state.perception);
     try controller.control(&state.control, &state.perception, state.mission.mission_id == .thruster_control);
-    try visualizer.Visualize(&state.visualizer, &state.simulator, &state.control, &state.perception, &state.mission);
+    // try visualizer.Visualize(&state.visualizer, &state.simulator, &state.control, &state.perception, &state.mission);
+    //TODO: THe visualizer should be out of the runtime. Because visualizer must have the possibility to handle multiple  states at the same time.
 }
 
 pub fn checkMissionDeadline(state: *State, io: std.Io) !void {
@@ -53,8 +51,8 @@ pub fn checkMissionDeadline(state: *State, io: std.Io) !void {
 pub fn run(state: *State, io: std.Io) !void {
     if (state.mission_exec.status == .running) {
         try checkMissionDeadline(state, io);
-        try WaitQueue.wait(state);
+        try sim_world.SimulationWorldTick(&state.simulator, state.control.thrusters[0..]);
+        try sensors.ReceiveSensor(&state.sensor, &state.simulator);
         try ComputeTick(state);
-        try WaitQueue.flush(state);
     }
 }

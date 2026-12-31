@@ -36,10 +36,39 @@
             .url = "git+https://github.com/raylib-zig/raylib-zig?ref=devel#28bbe30112f605da918db00eff53a75ce1aa9180",
             .hash = "raylib_zig-6.2.0-KE8RELGmBQDX1v1DqBN57pNxJ-b-MIa1S-M7NXT9Eplr",
         },
+        .libccd = .{
+            .url = "https://github.com/danfis/libccd/archive/7931e764a19ef6b21b443376c699bbc9c6d4fba8.tar.gz",
+            .hash = "N-V-__8AADIlBQAOpB1KlmUo-okYL9GAGoisDY68IGLWg2_Q",
+        },
+        .qhull = .{
+            .url = "https://github.com/qhull/qhull/archive/62ccc56af071eaa478bef6ed41fd7a55d3bb2d80.tar.gz",
+            .hash = "N-V-__8AAM2rYwBtJYmeLMuWXgQj1XC0kb7S4Nb9_BDF3Djq",
+        },
+        .lodepng = .{
+            .url = "https://github.com/lvandeve/lodepng/archive/17d08dd26cac4d63f43af217ebd70318bfb8189c.tar.gz",
+            .hash = "N-V-__8AAKaYDgDveqLc9WfLwZdg7DbFSs0GNiAPIQc9hNWT",
+        },
+        .tinyxml2 = .{
+            .url = "https://github.com/leethomason/tinyxml2/archive/e6caeae85799003f4ca74ff26ee16a789bc2af48.tar.gz",
+            .hash = "N-V-__8AALTGLgCclHw77LUQMrlFlznWbGvs1j1OdWKEr1pr",
+        },
+        .tinyobjloader = .{
+            .url = "https://github.com/tinyobjloader/tinyobjloader/archive/1421a10d6ed9742f5b2c1766d22faa6cfbc56248.tar.gz",
+            .hash = "N-V-__8AANoTIgDH8gfQyCs71Hd1Ed1-xtfVL8p-HHwNIFo2",
+        },
+        .miniz = .{
+            .url = "https://github.com/richgel999/miniz/archive/d10b03cc73475af673df40f06e5cefd1d5f940d9.tar.gz",
+            .hash = "N-V-__8AAD1bFgCo_BgYuBA0OW9tFbkw5ALfT3v1UxD2ImTa",
+        },
+        .marchingcubecpp = .{
+            .url = "https://github.com/aparis69/MarchingCubeCpp/archive/f03a1b3ec29b1d7d865691ca8aea4f1eb2c2873d.tar.gz",
+            .hash = "N-V-__8AANhWAAC4abJO8FuO_0SpM3kpEQHm8Y_rY3uTj_-E",
+        },
     },
     .paths = .{
         "build.zig",
         "build.zig.zon",
+        "build",
         "src",
         "tests",
         "tools",

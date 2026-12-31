@@ -15,8 +15,4 @@ pub const sensors = struct {
     pub fn ReceiveSensor(_: *sensor_types.ReplaySensorContext, _: *RecordingContext) !void {
         return error.ReplayNotImplemented;
     }
-
-    pub fn consumeImu(sensor: *sensor_types.ReplaySensorContext) void {
-        sensor_types.consumeImu(sensor);
-    }
 };

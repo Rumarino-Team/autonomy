@@ -1,9 +1,9 @@
 # Autonomy
 
-Needs Zig 0.17+, CMake, and a C/C++ toolchain. On Debian/Ubuntu:
+Needs Zig 0.17+ and a C/C++ toolchain. On Debian/Ubuntu:
 
 ```sh
-sudo apt install build-essential cmake pkg-config python3 \
+sudo apt install build-essential pkg-config python3 \
   libsdl2-dev libgl1-mesa-dev libx11-dev libxcursor-dev \
   libxinerama-dev libxrandr-dev libxi-dev
 ```
@@ -22,11 +22,7 @@ zig build run -Dsimulator -Dgui -Doptimize=ReleaseFast -- --fast  # fastest GUI
 
 The visualizer is built into the runtime. The GUI reads and writes `State` directly, and closing the window ends the mission.
 
-Each `-Dsimulator` build re-runs MuJoCo's CMake configure (about 1 s). Once the dependencies are downloaded, you can make that step much faster:
-
-```sh
-cmake -S vendor/mujoco -B vendor/mujoco/build -DFETCHCONTENT_FULLY_DISCONNECTED=ON
-```
+`zig build -Dsimulator` compiles MuJoCo from `vendor/mujoco` with Zig. The first simulator build fetches MuJoCo's third-party sources into the Zig cache.
 
 ## Hardware (Jetson + Proteus)
 

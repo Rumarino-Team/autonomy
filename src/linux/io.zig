@@ -1334,10 +1334,6 @@ pub const sensors = struct {
         return true;
     }
 
-    pub fn consumeImu(sensor: *Sensor) void {
-        sensor_types.consumeImu(sensor);
-    }
-
     pub fn cameraFd(sensor: *const Sensor) !std.posix.fd_t {
         const fd = sensor.v4l2.fd;
         return if (fd >= 0) fd else error.CameraNotConfigured;

@@ -117,31 +117,6 @@ const linear_lanes = [3]i32{ 0, 1, 2 };
 const angular_lanes = [3]i32{ 3, 4, 5 };
 const vec_eps: f64 = 1e-6;
 
-pub fn control(
-    control_ctx: anytype,
-    perception: *const perception_mod.PerceptionContext,
-    thruster_control: bool,
-) !void {
-    // Direct Control of the Thusters bypass Controller algoritms
-    if (thruster_control) {
-        control_ctx.thrusters = control_ctx.commanded_thrusters;
-    } else {
-        _ = controlUpdate(control_ctx, perception);
-    }
-}
-
-/// Updates the controller state and writes `control_ctx.thrusters`.
-pub fn controlUpdate(control_ctx: anytype, perception: *const perception_mod.PerceptionContext) []f64 {
-    const ibvs = IbvsCommand(control_ctx, perception);
-    const slam = SlamCommand(control_ctx, perception);
-    const command = ComposeCommand(control_ctx, perception, ibvs, slam);
-    const force = TranslationControl(control_ctx, perception, command);
-    const coverage = CoverMissingForce(control_ctx, force);
-    const tilted = ApplyTilt(control_ctx, perception, command, coverage);
-    const torque = AttitudeControl(control_ctx, perception, tilted.attitude_error);
-    return AllocateThrusters(control_ctx, tilted.force, torque);
-}
-
 fn IbvsCommand(control_ctx: anytype, perception: *const perception_mod.PerceptionContext) IbvsCommandResult {
     const desired: math.Quaternionf = .{
         control_ctx.target_ibvs_camera_vector.cx,
@@ -554,3 +529,31 @@ pub fn coverForce(
     const chosen = best orelse return .{ .force = available };
     return .{ .force = chosen.force, .tilt = .{ .axis = chosen.axis, .angle = chosen.angle } };
 }
+
+
+
+pub fn control(
+    control_ctx: anytype,
+    perception: *const perception_mod.PerceptionContext,
+    thruster_control: bool,
+) !void {
+    // Direct Control of the Thusters bypass Controller algoritms
+    if (thruster_control) {
+        control_ctx.thrusters = control_ctx.commanded_thrusters;
+    } else {
+        _ = controlUpdate(control_ctx, perception);
+    }
+}
+
+/// Updates the controller state and writes `control_ctx.thrusters`.
+pub fn controlUpdate(control_ctx: anytype, perception: *const perception_mod.PerceptionContext) []f64 {
+    const ibvs = IbvsCommand(control_ctx, perception);
+    const slam = SlamCommand(control_ctx, perception);
+    const command = ComposeCommand(control_ctx, perception, ibvs, slam);
+    const force = TranslationControl(control_ctx, perception, command);
+    const coverage = CoverMissingForce(control_ctx, force);
+    const tilted = ApplyTilt(control_ctx, perception, command, coverage);
+    const torque = AttitudeControl(control_ctx, perception, tilted.attitude_error);
+    return AllocateThrusters(control_ctx, tilted.force, torque);
+}
+
