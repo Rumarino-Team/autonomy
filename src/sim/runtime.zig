@@ -1,0 +1,60 @@
+const std = @import("std");
+const sim_context = @import("Context.zig");
+const drivers = @import("io.zig");
+const WaitQueue = @import("WaitQueue.zig");
+const sensors = drivers.sensors;
+const perception = @import("../autonomy/perception/perception.zig");
+const planning = @import("../autonomy/planning/planning.zig");
+const controller = @import("../autonomy/controller/controller.zig");
+const mission = @import("../autonomy/mission/missionv1.zig");
+const visualizer = @import("../visualizer/visualizer.zig");
+const sim_world = @import("SimulationWorld.zig");
+const hydrus = @import("../robots/auvs/hydrus_auv.zig");
+
+pub const State = sim_context.State;
+pub const Configuration = sim_context.Configuration;
+
+pub fn init(state: *State, allocator: std.mem.Allocator, io: std.Io) !void {
+    hydrus.initAutonomy(&state.control, &state.perception, &state.planning, &state.mission, &state.mission_exec);
+    try sim_world.SimulationWorldInit(&state.simulator, allocator, io);
+    errdefer sim_world.SimulationWorldDeinit(&state.simulator);
+    try mission.startMission(&state.mission, &state.mission_exec, &mission.robosub);
+    try sensors.init(&state.sensor, &state.simulator);
+    errdefer sensors.deinit(&state.sensor, state.simulator.allocator);
+    try visualizer.init(&state.visualizer, &state.simulator, allocator);
+    try WaitQueue.init(state);
+}
+
+pub fn deinit(state: *State) void {
+    WaitQueue.deinit(state);
+    visualizer.deinit(&state.visualizer);
+    sensors.deinit(&state.sensor, state.simulator.allocator);
+    sim_world.SimulationWorldDeinit(&state.simulator);
+}
+
+pub fn ComputeTick(state: *State) !void {
+    try perception.Perception(&state.perception, &state.sensor, .simulation);
+    try mission.RunMission(&state.mission, &state.mission_exec, &state.perception, &state.control);
+    try planning.LocalPlanning(&state.planning, &state.perception);
+    try controller.control(&state.control, &state.perception, state.mission.mission_id == .thruster_control);
+    try visualizer.Visualize(&state.visualizer, &state.simulator, &state.control, &state.perception, &state.mission);
+}
+
+pub fn checkMissionDeadline(state: *State, io: std.Io) !void {
+    const deadline_ns = state.mission.deadline_ns;
+    if (deadline_ns == 0) return;
+    const now = std.Io.Clock.awake.now(io).toNanoseconds();
+    if (now >= deadline_ns) {
+        state.mission_exec.status = .expired;
+        return error.MissionExpired;
+    }
+}
+
+pub fn run(state: *State, io: std.Io) !void {
+    if (state.mission_exec.status == .running) {
+        try checkMissionDeadline(state, io);
+        try WaitQueue.wait(state);
+        try ComputeTick(state);
+        try WaitQueue.flush(state);
+    }
+}

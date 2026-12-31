@@ -1,5 +1,4 @@
-//! Serial protocol shared by the ATmega328P firmware (src/mcu_main.zig,
-//! src/drivers/McuDrivers.zig) and the Linux runtime (src/drivers/LinuxDrivers.zig).
+//! Serial protocol shared by the ATmega328P firmware (src/mcu/) and the Linux runtime (src/linux/).
 //! Commands are [0xA5 0x5A][packed PWM deltas][u16 LE CRC-16/CCITT of the payload].
 //! Replies are [0xA5 0x5A][type][body][u16 LE CRC-16/CCITT of type + body].
 //! No std: this file is compiled for the ATmega328P as well as the host.

@@ -33,7 +33,7 @@ const std = @import("std");
 const math = @import("../../math.zig");
 const Context = @import("../../Context.zig");
 const controller = @import("../controller/controller.zig");
-const State = Context.State;
+const perception_mod = @import("../perception/perception.zig");
 
 pub const Goal = struct {
     position: Context.Vector3,
@@ -133,50 +133,55 @@ pub const robosub = [_]Task{
     .pass_reverse,
 };
 
-pub fn startMission(state: *State, program: []const Task) !void {
-    try state.mission_exec.start(program);
-    state.mission.goals_len = 0;
+pub fn startMission(mission_ctx: *MissionContext, exec: *Executor, program: []const Task) !void {
+    try exec.start(program);
+    mission_ctx.goals_len = 0;
 }
 
-pub fn lookAt(state: *const State, from: Vec, target: Vec) math.Quaternionf {
+pub fn lookAt(control_ctx: *const controller.ControlContext, from: Vec, target: Vec) math.Quaternionf {
     const offset = target - from;
-    if (math.length3f(offset) <= 1e-6) return state.control.target_orientation;
+    if (math.length3f(offset) <= 1e-6) return control_ctx.target_orientation;
     return math.lookWithinLimits(
-        state.control.camera_forward,
+        control_ctx.camera_forward,
         math.normalize3f(offset),
         math.identity,
-        state.control.rotation_limit,
-    ) catch state.control.target_orientation;
+        control_ctx.rotation_limit,
+    ) catch control_ctx.target_orientation;
 }
 
-fn applyGoal(state: *State, goal: Target) void {
-    const orientation = lookAt(state, goal.position, goal.look_at);
-    state.control.available_vioslam_degress = .{ true, true, true, true, true, true };
-    state.control.direct_controlled_translation = null;
-    state.control.target_position = goal.position;
-    state.control.target_orientation = orientation;
-    state.mission.goals[0] = .{
+fn applyGoal(mission_ctx: *MissionContext, control_ctx: *controller.ControlContext, goal: Target) void {
+    const orientation = lookAt(control_ctx, goal.position, goal.look_at);
+    control_ctx.available_vioslam_degress = .{ true, true, true, true, true, true };
+    control_ctx.direct_controlled_translation = null;
+    control_ctx.target_position = goal.position;
+    control_ctx.target_orientation = orientation;
+    mission_ctx.goals[0] = .{
         .position = goal.position,
         .look_at = orientation,
-        .Ibvs_vector = state.control.target_ibvs_camera_vector,
+        .Ibvs_vector = control_ctx.target_ibvs_camera_vector,
     };
-    state.mission.goals_len = 1;
+    mission_ctx.goals_len = 1;
 }
 
-pub fn RunMission(state: *State) !void {
-    try state.mission_exec.update(state);
-    switch (state.mission_exec.status) {
+pub fn RunMission(
+    mission_ctx: *MissionContext,
+    exec: *Executor,
+    perception: *const perception_mod.PerceptionContext,
+    control_ctx: *controller.ControlContext,
+) !void {
+    try exec.update(perception);
+    switch (exec.status) {
         .failed => return error.MissionFailed,
         .cancelled => return error.MissionCancelled,
         .expired => return error.MissionExpired,
         .running, .completed => {},
     }
-    if (state.mission_exec.currentGoal()) |goal| {
-        applyGoal(state, goal);
+    if (exec.currentGoal()) |goal| {
+        applyGoal(mission_ctx, control_ctx, goal);
     } else {
-        state.mission.goals_len = 0;
-        state.control.available_vioslam_degress = .{ true, true, true, true, true, true };
-        state.control.direct_controlled_translation = null;
+        mission_ctx.goals_len = 0;
+        control_ctx.available_vioslam_degress = .{ true, true, true, true, true, true };
+        control_ctx.direct_controlled_translation = null;
     }
 }
 
@@ -244,8 +249,7 @@ pub const Executor = struct {
         e.goal_len += 1;
     }
 
-    fn frameFromState(e: *Executor, state: *State) MissionFrame {
-        const perception = &state.perception;
+    fn frameFromPerception(e: *Executor, perception: *const perception_mod.PerceptionContext) MissionFrame {
         const seen: usize = perception.seen_objects_len;
         var count: usize = 0;
         for (perception.persistent_yolo_objects_array[0..seen]) |object| {
@@ -323,14 +327,14 @@ pub const Executor = struct {
         }
     }
 
-    pub fn update(e: *Executor, state: *State) !void {
+    pub fn update(e: *Executor, perception: *const perception_mod.PerceptionContext) !void {
         if (e.status != .running) return;
         errdefer e.stop(.failed);
 
-        const frame = e.frameFromState(state);
+        const frame = e.frameFromPerception(perception);
 
         if (e.goal_index < e.goal_len) {
-            if (e.goals[e.goal_index].reached(state.perception.estimated_position)) e.goal_index += 1;
+            if (e.goals[e.goal_index].reached(perception.estimated_position)) e.goal_index += 1;
             if (e.goal_index < e.goal_len) return;
         }
 

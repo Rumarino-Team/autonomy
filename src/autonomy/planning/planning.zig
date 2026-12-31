@@ -1,4 +1,4 @@
-const State = @import("../../Context.zig").State;
+const perception = @import("../perception/perception.zig");
 
 pub const DepthKeyFrames = struct {
     // TODOD
@@ -9,13 +9,14 @@ pub const VoxelFrame = struct {
 pub const MeshFrame = struct {};
 
 pub const PlanningContext = struct {
-    depth_keyframes_buffer: [10]DepthKeyFrames,
-    voxel_representation: [5]VoxelFrame,
-    mesh_representation: [5]MeshFrame,
+    depth_keyframes_buffer: [10]DepthKeyFrames = @splat(.{}),
+    voxel_representation: [5]VoxelFrame = @splat(.{}),
+    mesh_representation: [5]MeshFrame = @splat(.{}),
 };
 
-pub fn LocalPlanning(state: *State) !void {
-    _ = state;
+pub fn LocalPlanning(planning: *PlanningContext, perception_ctx: *const perception.PerceptionContext) !void {
+    _ = planning;
+    _ = perception_ctx;
 
     // Planning depends on the map representation
     // I have the following ideas:

@@ -6,11 +6,10 @@
 //!         Ideally should import the fuzzer from here if we want to visualize the fuzzing process
 //! 
 const std = @import("std");
-const context = @import("../Context.zig");
-const runtime = @import("../runtime/runtimev2.zig");
-const hydrus = @import("../robots/auvs/hydrus_auv.zig");
+const sim_context = @import("Context.zig");
+const runtime = @import("runtime.zig");
 
-const Configuration = context.Configuration;
+const Configuration = sim_context.Configuration;
 const simulator_enabled = @import("build_options").simulator;
 const Io = std.Io;
 
@@ -99,7 +98,7 @@ fn fuzzWorker(
     };
     defer runtime.deinit(state);
 
-    hydrus.initState(state);
+    state.* = .{};
     runtime.init(state, allocator, io) catch |err| {
         std.log.err("Mission {d}: {s}", .{ id, @errorName(err) });
         return;
@@ -131,7 +130,7 @@ fn run(init: std.process.Init) !void {
 
     const allocator = init.arena.allocator();
     const state = try allocator.create(runtime.State);
-    hydrus.initState(state);
+    state.* = .{};
     try runtime.init(state, allocator, init.io);
     defer runtime.deinit(state);
     applySimulationPacing(state, init);

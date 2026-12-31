@@ -7,17 +7,16 @@ const abi = @import("Abi.zig");
 const hydro = @import("Hydrodynamics.zig");
 const math = @import("../math.zig");
 const context = @import("../Context.zig");
+const sim_context = @import("Context.zig");
 const runtime = abi.runtime;
 const compile = abi.compile;
 const Io = std.Io;
 
-const State = context.State;
-const Configuration = context.Configuration;
+const Configuration = sim_context.Configuration;
 const World = SimulationWorldContext;
 const Vector3 = context.Vector3;
-const build = @import("build_options");
-const Model = if (build.simulator) mj.mjModel else opaque {};
-const ModelData = if (build.simulator) mj.mjData else opaque {};
+const Model = mj.mjModel;
+const ModelData = mj.mjData;
 
 pub const Force = enum { gravity, hydrodynamics, thrusters };
 
@@ -31,7 +30,7 @@ const frame_ticks = 8;
 
 
 /// In-process simulation session: scene ownership, physics, and mission frames.
-/// Behavior lives in simulator/SimulationWorld.zig; this struct is the shared data.
+/// Behavior lives in sim/SimulationWorld.zig; this struct is the shared data.
 pub const SimulationWorldContext = struct {
     io: std.Io,
     robot_catalog: compile.RobotCatalog,
@@ -89,8 +88,7 @@ pub const LocalBounds = struct { lo: Vector3, hi: Vector3 };
 
 
 
-pub fn SimulationWorldInit(state: *State, allocator: std.mem.Allocator, io: std.Io) !void {
-    const world = &state.simulator;
+pub fn SimulationWorldInit(world: *World, allocator: std.mem.Allocator, io: std.Io) !void {
     const robot_name = Configuration.sim_robot;
     const scene_name = Configuration.sim_scene;
     world.* = .{
@@ -280,8 +278,7 @@ pub fn SimulationWorldInit(state: *State, allocator: std.mem.Allocator, io: std.
 }
 
 /// Release engine handles and the geometry caches. The mission arena owns the remaining scratch allocations.
-pub fn SimulationWorldDeinit(state: *State) void {
-    const world = &state.simulator;
+pub fn SimulationWorldDeinit(world: *World) void {
     if (!world.live) {
         world.* = undefined;
         return;
@@ -298,18 +295,16 @@ pub fn SimulationWorldDeinit(state: *State) void {
     world.* = undefined;
 }
 
-pub fn SimulationWorldTick(state: *State) !void {
-    return advanceFrame(state, true);
+pub fn SimulationWorldTick(world: *World, thrusters: []const f64) !void {
+    return advanceFrame(world, thrusters, true);
 }
 
-fn advanceFrame(state: *State, comptime allow_split: bool) !void {
-    if (Configuration.platform != .LinuxSimulator and Configuration.platform != .SimFuzzing) return;
-    const world = &state.simulator;
+fn advanceFrame(world: *World, thrusters: []const f64, comptime allow_split: bool) !void {
     if (!world.live) return error.SimulationNotInitialized;
 
     // Thruster commands come from the controller, normalized to [-1, 1].
-    for (state.control.thrusters[0..world.tam_len]) |v| if (!std.math.isFinite(v) or v < -1 or v > 1) return error.InvalidThrust;
-    for (state.control.thrusters[0..world.tam_len], 0..) |v, i| world.commands[i] = v;
+    for (thrusters[0..world.tam_len]) |v| if (!std.math.isFinite(v) or v < -1 or v > 1) return error.InvalidThrust;
+    for (thrusters[0..world.tam_len], 0..) |v, i| world.commands[i] = v;
 
     errdefer world.failed = true;
     const dt = timestep(world);

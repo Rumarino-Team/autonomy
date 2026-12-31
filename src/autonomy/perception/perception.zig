@@ -1,8 +1,6 @@
 const context = @import("../../Context.zig");
 const math = @import("../../math.zig");
-const State = context.State;
-const simulator_enabled = @import("build_options").simulator;
-const SimulationWorld = if (simulator_enabled) @import("../../simulator/SimulationWorld.zig") else struct {};
+const sensors = @import("../../sensors.zig");
 const vio = @import("vio.zig");
 
 pub const PerceptionContext = struct {
@@ -22,7 +20,7 @@ pub const PerceptionContext = struct {
     estimated_depth: f64,
 
 
-    
+
     // DEPTH Estimation
 
 };
@@ -30,8 +28,8 @@ pub const PerceptionContext = struct {
 
 var vio_state: vio.VioState = .{};
 
-pub fn CalculateDepth(state: *State) void {
-    _ = state;
+pub fn CalculateDepth(perception: *PerceptionContext) void {
+    _ = perception;
     // IMPLEMENT ALL THE DEPTH CALCULATIONS Possiblities
 
     // First idea to implement: Gather the data of the zed stereocamera
@@ -43,20 +41,20 @@ pub fn CalculateDepth(state: *State) void {
     //  Of a neural network which input was an RGB frame
 }
 
-pub fn CalculateVIO(state: *State) void {
-    const convention: vio.AccelConvention = switch (context.Configuration.platform) {
-        .LinuxSimulator, .SimFuzzing => .simulation,
-        .LinuxJetson, .LinuxLaptop => .hardware,
-    };
+pub fn CalculateVIO(
+    perception: *PerceptionContext,
+    rgb: sensors.ImageFrame,
+    imu: sensors.ImuSample,
+    imu_ok: bool,
+) void {
     const estimate = vio.update(
         &vio_state,
-        state.sensor.rgb,
-        state.sensor.imu,
-        state.sensor.imu_ok,
-        convention,
-        state.perception.delta_time,
+        rgb,
+        imu,
+        imu_ok,
+        .hardware,
+        perception.delta_time,
     );
-    const perception = &state.perception;
     perception.delta_time = estimate.dt;
     perception.estimated_position = estimate.position;
     perception.estimated_attitude = estimate.attitude;
@@ -67,33 +65,27 @@ pub fn CalculateVIO(state: *State) void {
     perception.attitude_ok = @splat(estimate.attitude_ok);
     if (estimate.width != 0) perception.image_width = estimate.width;
     if (estimate.height != 0) perception.image_height = estimate.height;
-    if (state.sensor.platform_data == .Simulation) {
-        perception.estimated_depth = state.sensor.platform_data.Simulation.pressure_depth;
-    }
 }
 
-pub fn RunYoloDetection(state: *State) void {
-    _ = state;
+pub fn RunYoloDetection(perception: *PerceptionContext) void {
+    _ = perception;
 }
 
-pub fn CalculateClassicalSLAM(state: *State) void {
-    _ = state;
+pub fn CalculateClassicalSLAM(perception: *PerceptionContext) void {
+    _ = perception;
 }
 
 /// Simulation stands in for perception: copies the simulated sensor sample's ground truth
 /// (robot pose, rates, depth and camera detections) into the perception context.
 /// Detections are kept by id, so `persistent_yolo_objects_array` only grows.
-pub fn SimulatedGroundTruth(state: *State) void {
-    const world = &state.simulator;
-    const sim = &state.sensor.platform_data.Simulation;
+pub fn SimulatedGroundTruth(perception: *PerceptionContext, sim: anytype) void {
     const truth = &sim.ground_truth;
-    const perception = &state.perception;
-    perception.delta_time = SimulationWorld.tickDuration(world);
+    perception.delta_time = sim.tick_duration;
     perception.position_ok = truth.position_ok;
     perception.attitude_ok = truth.attitude_ok;
     perception.estimated_position = truth.camera_pose.pos;
     perception.estimated_attitude = truth.camera_pose.quat;
-    perception.estimated_velocity = SimulationWorld.fromAbi3(world.states[0].linear_vel);
+    perception.estimated_velocity = sim.linear_velocity;
     perception.estimated_angular_velocity = sim.gyro;
     perception.estimated_acceleration = sim.accel;
     perception.estimated_depth = sim.pressure_depth;
@@ -111,14 +103,18 @@ pub fn SimulatedGroundTruth(state: *State) void {
     }
 }
 
-pub fn Perception(state: *State) !void {
-    switch (context.Configuration.platform) {
-        .LinuxJetson, .LinuxLaptop => {
-            CalculateDepth(state);
-            CalculateVIO(state);
-            RunYoloDetection(state);
-            CalculateClassicalSLAM(state); // Loop Closures and Graphs optimizations
+pub fn Perception(
+    perception: *PerceptionContext,
+    sensor: anytype,
+    comptime kind: context.RuntimeKind,
+) !void {
+    switch (kind) {
+        .linux, .replay => {
+            CalculateDepth(perception);
+            CalculateVIO(perception, sensor.rgb, sensor.imu, sensor.imu_ok);
+            RunYoloDetection(perception);
+            CalculateClassicalSLAM(perception); // Loop Closures and Graphs optimizations
         },
-        .LinuxSimulator, .SimFuzzing => SimulatedGroundTruth(state),
+        .simulation => SimulatedGroundTruth(perception, &sensor.data),
     }
 }

@@ -4,14 +4,15 @@
 const std = @import("std");
 const simulator_enabled = @import("build_options").simulator;
 const rl = if (simulator_enabled) @import("raylib") else struct {};
-const C = @import("../Context.zig");
+const context = @import("../Context.zig");
 const math = @import("../math.zig");
-const abi = @import("../simulator/Abi.zig");
-const sim = if (simulator_enabled) @import("../simulator/SimulationWorld.zig") else struct {};
+const abi = @import("../sim/Abi.zig");
+const sim = if (simulator_enabled) @import("../sim/SimulationWorld.zig") else struct {};
+const sim_context = @import("../sim/Context.zig");
 const controller = @import("../autonomy/controller/controller.zig");
+const perception_mod = @import("../autonomy/perception/perception.zig");
 const mission = @import("../autonomy/mission/missionv1.zig");
-const State = C.State;
-const Configuration = C.Configuration;
+const Configuration = sim_context.Configuration;
 const World = if (simulator_enabled) sim.SimulationWorldContext else opaque {};
 
 pub const VisualizerContext = struct {
@@ -34,37 +35,43 @@ const tune_period: f64 = 0.1;
 // ---------------------------------------------------------------------------
 
 /// Opens the window and builds the scene meshes when `config.visualizer` is set.
-pub fn init(state: *State, allocator: std.mem.Allocator) !void {
-    state.visualizer = .{};
+pub fn init(visualizer: *VisualizerContext, world: *World, allocator: std.mem.Allocator) !void {
+    visualizer.* = .{};
     if (!Configuration.visualizer) return;
     if (!simulator_enabled) return error.VisualizerNotBuilt;
     const gui = try allocator.create(Gui);
     errdefer allocator.destroy(gui);
-    gui.* = try Gui.init(allocator, &state.simulator);
-    state.visualizer = .{ .enabled = true, .gui = gui };
+    gui.* = try Gui.init(allocator, world);
+    visualizer.* = .{ .enabled = true, .gui = gui };
 }
 
-pub fn deinit(state: *State) void {
+pub fn deinit(visualizer: *VisualizerContext) void {
     if (!simulator_enabled) return;
-    const gui = guiOf(state) orelse return;
+    const gui = guiOf(visualizer) orelse return;
     const allocator = gui.allocator;
     gui.deinit();
     allocator.destroy(gui);
-    state.visualizer = .{};
+    visualizer.* = .{};
 }
 
 /// One GUI frame. Returns `error.VisualizerClosed` once the window is closed.
-pub fn Visualize(state: *State) !void {
+pub fn Visualize(
+    visualizer: *VisualizerContext,
+    world: *World,
+    control_ctx: *controller.ControlContext,
+    perception: *perception_mod.PerceptionContext,
+    mission_ctx: *mission.MissionContext,
+) !void {
     if (!simulator_enabled) return;
-    if (state.visualizer.enabled) {
-        const gui = guiOf(state) orelse return;
+    if (visualizer.enabled) {
+        const gui = guiOf(visualizer) orelse return;
         if (rl.windowShouldClose()) return error.VisualizerClosed;
-        try gui.tick(state);
+        try gui.tick(world, control_ctx, perception, mission_ctx);
     }
 }
 
-fn guiOf(state: *State) ?*Gui {
-    const ptr = state.visualizer.gui orelse return null;
+fn guiOf(visualizer: *VisualizerContext) ?*Gui {
+    const ptr = visualizer.gui orelse return null;
     return @ptrCast(@alignCast(ptr));
 }
 
@@ -147,11 +154,15 @@ const Gui = struct {
         rl.closeWindow();
     }
 
-    fn tick(self: *Gui, state: *State) !void {
+    fn tick(
+        self: *Gui,
+        world: *World,
+        control: *controller.ControlContext,
+        perception: *perception_mod.PerceptionContext,
+        mission_ctx: *mission.MissionContext,
+    ) !void {
         const now = rl.getTime();
-        const control = &state.control;
-        const perception = &state.perception;
-        const active_mission = state.mission.mission_id;
+        const active_mission = mission_ctx.mission_id;
         const thrusters = control.thrusters[0..thrusterCount(control)];
 
         if (!self.saw_state) {
@@ -200,7 +211,7 @@ const Gui = struct {
             } else if (rl.checkCollisionPointRec(mouse, layout.activateRect())) {
                 self.pending_mission = self.chosen_mission;
                 self.command_mission = self.chosen_mission == .mission_control;
-                state.mission.mission_id = self.chosen_mission;
+                mission_ctx.mission_id = self.chosen_mission;
             }
         }
         const view3d = layout.sceneContent({});
@@ -237,7 +248,7 @@ const Gui = struct {
             self.pending_mission = next;
             self.follow_mission = false;
             if (self.command_mission) self.mission_target_initialized = false;
-            state.mission.mission_id = next;
+            mission_ctx.mission_id = next;
         }
 
         if (self.command_mission and focused) {
@@ -271,7 +282,7 @@ const Gui = struct {
 
             const clicked_send = mouse_click and rl.checkCollisionPointRec(rl.getMousePosition(), layout.sendButton());
             if ((rl.isKeyPressed(.enter) or clicked_send) and (self.mission_kind != .point or self.mission_target_initialized)) {
-                state.mission.request = switch (self.mission_kind) {
+                mission_ctx.request = switch (self.mission_kind) {
                     .point => .{
                         .kind = .point,
                         .maneuver = .move,
@@ -406,7 +417,7 @@ const Gui = struct {
             self.orbit_dist = @max(1.5, self.orbit_dist - rl.getMouseWheelMove());
         }
 
-        self.drawScene(state);
+        self.drawScene(world, control, perception, mission_ctx);
         const pose: math.Pose = .{ .pos = perception.estimated_position, .quat = perception.estimated_attitude };
         const euler = math.quaternionToEuler(pose.quat) * @as(math.Vector3f, @splat(180.0 / std.math.pi));
         const attitude = math.quaternionToRotationVector(math.quaternionMul(math.quaternionConjugate(pose.quat), control.target_orientation));
@@ -443,7 +454,7 @@ const Gui = struct {
             .attitude_error = picture3(attitude),
             .depth = perception.estimated_depth,
             .depth_ok = perception.position_ok[2],
-            .step = state.mission.step(),
+            .step = mission_ctx.step(),
             .position = picture3(pose.pos),
             .euler_deg = picture3(euler),
             .pose_valid = @reduce(.And, perception.position_ok) and @reduce(.And, perception.attitude_ok),
@@ -456,8 +467,13 @@ const Gui = struct {
         rl.endDrawing();
     }
 
-    fn drawScene(self: *Gui, state: *const State) void {
-        const perception = &state.perception;
+    fn drawScene(
+        self: *Gui,
+        world: *const World,
+        control: *const controller.ControlContext,
+        perception: *const perception_mod.PerceptionContext,
+        mission_ctx: *const mission.MissionContext,
+    ) void {
         const pos = perception.estimated_position;
         const quat = perception.estimated_attitude;
         const sub = toRay(narrow3(pos));
@@ -477,7 +493,7 @@ const Gui = struct {
         rl.clearBackground(.{ .r = 12, .g = 18, .b = 28, .a = 255 });
         rl.beginMode3D(camera);
         drawFollowingGrid(sub);
-        self.meshes.draw(state.simulator.states);
+        self.meshes.draw(world.states);
         rl.drawLine3D(sub, .{ .x = sub.x, .y = 0, .z = sub.z }, rl.fade(rl.Color.sky_blue, 0.45));
         drawBox(narrow3(pos), narrowQuat(quat), .{ 0.35, 0.8, 0.22 }, rl.Color.sky_blue);
         const nose = math.quaternionRotate(quat, .{ 0, 1, 0 });
@@ -491,7 +507,7 @@ const Gui = struct {
             rl.drawSphere(toRay(narrow3(self.mission_position)), 0.18, rl.Color.yellow);
             drawArrow(narrow3(self.mission_position), narrow3(self.mission_look_direction), 0.035, rl.Color.yellow);
         }
-        const force_error = math.quaternionRotate(quat, state.control.force_error);
+        const force_error = math.quaternionRotate(quat, control.force_error);
         if (@reduce(.Add, force_error * force_error) > 1e-6)
             drawArrow(narrow3(pos), narrow3(force_error), 0.03, rl.Color.yellow);
 
@@ -504,13 +520,13 @@ const Gui = struct {
             };
             drawBox(narrow3(object.bbox.pose.pos), narrowQuat(object.bbox.pose.quat), size, objectColor(object.cls));
         }
-        const goals = state.mission.goals[0..@min(state.mission.goals_len, state.mission.goals.len)];
+        const goals = mission_ctx.goals[0..@min(mission_ctx.goals_len, mission_ctx.goals.len)];
         for (goals, 0..) |goal, i| {
             const at = toRay(narrow3(goal.position));
             const color_goal = if (i == 0) rl.Color.white else rl.Color.lime;
             if (i + 1 < goals.len)
                 rl.drawLine3D(at, toRay(narrow3(goals[i + 1].position)), rl.Color.lime);
-            drawArrow(narrow3(goal.position), narrow3(math.quaternionRotate(goal.look_at, state.control.camera_forward)), 0.015, rl.fade(color_goal, 0.65));
+            drawArrow(narrow3(goal.position), narrow3(math.quaternionRotate(goal.look_at, control.camera_forward)), 0.015, rl.fade(color_goal, 0.65));
             rl.drawSphere(at, if (i == 0) 0.18 else 0.1, color_goal);
         }
         rl.endMode3D();
@@ -523,7 +539,7 @@ const Gui = struct {
 fn thrusterCount(control: *const controller.ControlContext) usize {
     var count: usize = 0;
     for (control.tam, 0..) |row, i| {
-        if (@reduce(.Or, row != @as(C.Vector6, @splat(0)))) count = i + 1;
+        if (@reduce(.Or, row != @as(context.Vector6, @splat(0)))) count = i + 1;
     }
     return count;
 }
@@ -1066,7 +1082,7 @@ pub const Data = struct {
     direct_thruster_count: usize,
     direct_thruster_values: []const f64,
     direct_thruster_drag: ?usize,
-    boxes: []const C.Object,
+    boxes: []const context.Object,
 };
 
 fn runtimeName(mission_id: mission.MissionId) [:0]const u8 {

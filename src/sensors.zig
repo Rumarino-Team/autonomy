@@ -1,9 +1,6 @@
-//! Shared sensor layouts used by VIO, perception, Linux drivers, and simulated drivers.
-const std = @import("std");
-const math = @import("../math.zig");
-const context = @import("../Context.zig");
-const abi = @import("../simulator/Abi.zig");
-const runtime = abi.runtime;
+//! Shared sensor layouts used by VIO, perception, and every platform IO layer.
+const math = @import("math.zig");
+const context = @import("Context.zig");
 
 pub const imu_hz: usize = 400;
 pub const imu_samples_per_tick = (imu_hz + context.mission_hz - 1) / context.mission_hz;
@@ -87,28 +84,6 @@ pub const DepthFrame = struct {
     sequence: u32,
 };
 
-pub const CapturedFrame = struct {
-    index: u32,
-    image: ImageFrame,
-};
-
-pub const V4l2Data = struct {
-    fd: c_int = -1,
-    /// Full side-by-side width; the left eye is the first `width / 2` pixels of each row.
-    width: u32 = 0,
-    height: u32 = 0,
-    /// Bytes per row. Can exceed `width * 2` because the driver may pad rows for alignment.
-    stride: u32 = 0,
-    /// Driver buffers mapped into this process; reading them needs no copy out of the kernel.
-    buffers: [4][]align(std.heap.page_size_min) u8 = undefined,
-    buffer_len: u32 = 0,
-    /// Whether VIDIOC_STREAMON succeeded, so shutdown knows to call VIDIOC_STREAMOFF.
-    streaming: bool = false,
-    /// Buffer that `SensorContext.rgb` points into. The driver can't reuse it until it is queued again.
-    held_index: ?u32 = null,
-    pending: ?CapturedFrame = null,
-};
-
 /// Simulator ground truth carried with a sensor sample.
 pub const GroundTruth = struct {
     active: bool = false,
@@ -119,65 +94,23 @@ pub const GroundTruth = struct {
     objects: [context.max_objects]context.Object = undefined,
 };
 
-pub const SensorSimulatedData = struct {
-    timestamp_ns: u64 = 0,
-    image_width: u32 = 0,
-    image_height: u32 = 0,
-    accel: context.Vector3 = @splat(0),
-    gyro: context.Vector3 = @splat(0),
-    imu_quat: context.Vector4 = .{ 0, 0, 0, 1 },
-    pressure_depth: f64 = 0,
-    pressure_depth_ok: bool = false,
-    ground_truth: GroundTruth = .{},
-    /// Last generated robot-sensor readings. Camera object slices point into `detections`.
-    samples: []runtime.SensorSample = &.{},
-    detections: []runtime.Detection = &.{},
+pub const empty_image: ImageFrame = .{
+    .data = &.{},
+    .width = 0,
+    .height = 0,
+    .stride = 0,
+    .format = .yuyv,
+    .timestamp_ns = 0,
+    .sequence = 0,
 };
 
-pub const PlatformData = union(enum) {
-    Linux: V4l2Data,
-    Simulation: SensorSimulatedData,
-};
-
-pub const SensorContext = struct {
-    platform_data: PlatformData,
-    imu_buffer: ImuBuffer = .{},
-    /// Latest RGB view; on Linux this may alias a mapped V4L2 buffer (see V4l2Data.held_index).
-    rgb: ImageFrame = .{
-        .data = &.{},
-        .width = 0,
-        .height = 0,
-        .stride = 0,
-        .format = .yuyv,
-        .timestamp_ns = 0,
-        .sequence = 0,
-    },
-    /// Latest IMU sample. Simulation fills this each tick; Linux stays `imu_ok = false` until a driver exists.
-    imu: ImuSample = .{
-        .linear_acceleration = @splat(0),
-        .angular_velocity = @splat(0),
-        .orientation = null,
-        .magnetic_field = null,
-        .temperature_c = 0,
-        .timestamp_ns = 0,
-    },
-    imu_ok: bool = false,
-    /// Linux ZED MCU hidraw fd. `-1` when the HID IMU is closed.
-    imu_hid_fd: c_int = -1,
-    /// Linux ZED X Nano right eye. `null` on ZED 2i and simulation.
-    right: ?V4l2Data = null,
-    /// Latest right-eye view; on Nano this aliases a mapped V4L2 buffer.
-    rgb_right: ImageFrame = .{
-        .data = &.{},
-        .width = 0,
-        .height = 0,
-        .stride = 0,
-        .format = .ba10,
-        .timestamp_ns = 0,
-        .sequence = 0,
-    },
-    /// Linux ZED X SPSC IMU fd. `-1` when the SPSC device is closed.
-    imu_spsc_fd: c_int = -1,
+pub const empty_imu: ImuSample = .{
+    .linear_acceleration = @splat(0),
+    .angular_velocity = @splat(0),
+    .orientation = null,
+    .magnetic_field = null,
+    .temperature_c = 0,
+    .timestamp_ns = 0,
 };
 
 pub const max_rgb_bytes: usize = 1920 * 1200 * 3;
@@ -197,8 +130,7 @@ pub const Sample = struct {
     ground_truth: GroundTruth = .{},
 };
 
-pub fn consumeImu(state: *context.State) void {
-    const sensor = &state.sensor;
+pub fn consumeImu(sensor: anytype) void {
     const samples = sensor.imu_buffer.measurements();
 
     sensor.imu_ok = samples.len != 0;

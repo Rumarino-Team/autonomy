@@ -1,6 +1,6 @@
 //! ATmega328P drivers: USART0, Timer0 millisecond clock, and thruster PWM.
-//! The packet layout stays in `microcontroller/protocol.zig`.
-const protocol = @import("microcontroller/protocol.zig");
+//! The packet layout stays in `src/protocol.zig`.
+const protocol = @import("proteus_protocol");
 
 fn io8(comptime address: u16) *volatile u8 {
     return @ptrFromInt(address);

@@ -2,10 +2,13 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const context = @import("../Context.zig");
-const State = context.State;
-const Configuration = context.Configuration;
+const linux_context = @import("Context.zig");
+const Configuration = linux_context.Configuration;
 const sensor_types = @import("sensors.zig");
-const protocol = @import("microcontroller/protocol.zig");
+const Sensor = sensor_types.LinuxSensorContext;
+const perception_mod = @import("../autonomy/perception/perception.zig");
+const controller = @import("../autonomy/controller/controller.zig");
+const protocol = @import("../protocol.zig");
 const net = std.Io.net;
 const linux = std.os.linux;
 
@@ -293,10 +296,10 @@ pub const networking = struct {
         position: *const context.Vector3,
         orientation: *const context.Vector4,
 
-        fn borrow(state: *const State) TelemetrySendData {
+        fn borrow(perception: *const perception_mod.PerceptionContext) TelemetrySendData {
             return .{
-                .position = &state.perception.estimated_position,
-                .orientation = &state.perception.estimated_attitude,
+                .position = &perception.estimated_position,
+                .orientation = &perception.estimated_attitude,
             };
         }
     };
@@ -309,8 +312,8 @@ pub const networking = struct {
         },
     };
 
-    pub fn pollData(state: *State) !void {
-        const socket = state.networking.socket orelse return;
+    pub fn pollData(net_ctx: *NetworkingContext, control_ctx: *controller.ControlContext) !void {
+        const socket = net_ctx.socket orelse return;
         var buffer: [@sizeOf(CommandPacket)]u8 = undefined;
         const size = while (true) {
             const result = linux.recvfrom(socket.handle, &buffer, buffer.len, linux.MSG.DONTWAIT | linux.MSG.TRUNC, null, null);
@@ -325,13 +328,13 @@ pub const networking = struct {
         const packet = std.mem.bytesToValue(CommandPacket, &buffer);
 
         // x86_64 is little-endian, so the wire layout already matches.
-        state.control.odometry.rotation_gate *= packet.pid_constants.rotation_gate;
+        control_ctx.odometry.rotation_gate *= packet.pid_constants.rotation_gate;
         inline for (0..6) |i| {
-            state.control.odometry.kp[i] *= packet.pid_constants.kp[i];
-            state.control.odometry.ki[i] *= packet.pid_constants.ki[i];
-            state.control.odometry.kd[i] *= packet.pid_constants.kd[i];
+            control_ctx.odometry.kp[i] *= packet.pid_constants.kp[i];
+            control_ctx.odometry.ki[i] *= packet.pid_constants.ki[i];
+            control_ctx.odometry.kd[i] *= packet.pid_constants.kd[i];
         }
-        state.networking.received_packets +%= 1;
+        net_ctx.received_packets +%= 1;
     }
 
     fn Iovecs(comptime T: type) type {
@@ -354,9 +357,9 @@ pub const networking = struct {
     }
 
 
-    pub fn sendData(state : *const State) !void{
-        const socket = state.networking.socket orelse return;
-        const data = TelemetrySendData.borrow(state);
+    pub fn sendData(net_ctx: *const NetworkingContext, perception: *const perception_mod.PerceptionContext) !void {
+        const socket = net_ctx.socket orelse return;
+        const data = TelemetrySendData.borrow(perception);
         const vectors = collectIovecs(data);
     
         const message : linux.msghdr_const = .{
@@ -384,11 +387,10 @@ pub const networking = struct {
 
     pub const robot_port: u16 = 7101;
     pub const visualizer_port: u16 = 7111;
-    pub fn init(state: *State, io: std.Io) !void {
-        const net_ctx = &state.networking;
+    pub fn init(net_ctx: *NetworkingContext, io: std.Io) !void {
         net_ctx.* = .{ .io = io };
 
-        const host = context.Configuration.visualizer_host orelse return;
+        const host = Configuration.visualizer_host orelse return;
         const destination = (if (host.len >= 2 and host[0] == '[' and host[host.len - 1] == ']')
             net.IpAddress.parseIp6(host[1 .. host.len - 1], visualizer_port)
         else
@@ -402,14 +404,13 @@ pub const networking = struct {
         net_ctx.ip_address = destination;
     }
 
-    pub fn deinit(state: *State) void {
-        const net_ctx = &state.networking;
+    pub fn deinit(net_ctx: *NetworkingContext) void {
         if (net_ctx.socket) |socket| socket.close(net_ctx.io);
         net_ctx.socket = null;
     }
 
-    pub fn Networking(state: *State) !void {
-        try pollData(state);
+    pub fn Networking(net_ctx: *NetworkingContext, control_ctx: *controller.ControlContext) !void {
+        try pollData(net_ctx, control_ctx);
         // UDP telemetry is submitted from `AsyncWaitQueue.flush` after the tick.
     }
 };
@@ -443,10 +444,8 @@ pub const micro = struct {
 
         bytes: [size]u8,
 
-        pub fn encode(state: *const State) ThrusterCommand {
-            //  Take the data from the state
-            // and convert borrow the data  so that it can be trasnfered through serial
-            return fromThrusters(state.control.thrusters[0..protocol.thruster_count]);
+        pub fn encode(thrusters: *const [context.thruster_count]f64) ThrusterCommand {
+            return fromThrusters(thrusters[0..protocol.thruster_count]);
         }
 
         /// Non-finite values become 0 and the rest are clamped to [-1, 1], then scaled
@@ -466,8 +465,7 @@ pub const micro = struct {
 
     /// Opens the serial link when `config.serial_device` is set.
     /// Only Proteus has thruster firmware on the ATmega328P runtime.
-    pub fn init(state: *State, io: std.Io) !void {
-        const mc = &state.micro;
+    pub fn init(mc: *MicroControllerContext, io: std.Io) !void {
         mc.io = io;
         if (comptime Configuration.serial_device == null) return;
         const path = comptime Configuration.serial_device.?;
@@ -476,8 +474,7 @@ pub const micro = struct {
     }
 
     /// Commands neutral thrust before closing, so the robot does not wait for the firmware's timeout.
-    pub fn deinit(state: *State) void {
-        const mc = &state.micro;
+    pub fn deinit(mc: *MicroControllerContext) void {
         const driver = if (mc.serial) |*open| open else return;
         if (!driver.busy() and !driver.tx_failed) {
             const neutral = ThrusterCommand.fromThrusters(&@splat(0));
@@ -489,14 +486,13 @@ pub const micro = struct {
 
     /// Sends this tick's thruster command and reads any firmware replies.
     /// If the previous command is still being written, this tick's command is skipped.
-    pub fn sendThrusters(state: *State) !void {
-        const mc = &state.micro;
+    pub fn sendThrusters(mc: *MicroControllerContext, thrusters: *const [context.thruster_count]f64) !void {
         const driver = if (mc.serial) |*open| open else return;
         try driver.progress(mc.io);
         if (driver.busy()) {
             mc.debug_skipped_commands += 1;
         } else {
-            try driver.sendRaw(mc.io, &ThrusterCommand.encode(state).bytes);
+            try driver.sendRaw(mc.io, &ThrusterCommand.encode(thrusters).bytes);
             mc.debug_sent_commands += 1;
         }
         try readReplies(mc, driver);
@@ -506,24 +502,22 @@ pub const micro = struct {
         while (try readReplyBatch(mc, driver)) {}
     }
 
-    pub fn pollReply(state: *State) !void {
-        const mc = &state.micro;
+    pub fn pollReply(mc: *MicroControllerContext) !void {
         const driver = if (mc.serial) |*open| open else return;
         _ = try readReplyBatch(mc, driver);
     }
 
-    pub fn pollHandle(state: *const State) ?std.os.linux.fd_t {
-        const driver = if (state.micro.serial) |*open| open else return null;
+    pub fn pollHandle(mc: *const MicroControllerContext) ?std.os.linux.fd_t {
+        const driver = if (mc.serial) |*open| open else return null;
         return driver.pollHandle();
     }
 
-    pub fn txBusy(state: *const State) bool {
-        const driver = if (state.micro.serial) |*open| open else return false;
+    pub fn txBusy(mc: *const MicroControllerContext) bool {
+        const driver = if (mc.serial) |*open| open else return false;
         return driver.busy();
     }
 
-    pub fn progressTx(state: *State) !void {
-        const mc = &state.micro;
+    pub fn progressTx(mc: *MicroControllerContext) !void {
         const driver = if (mc.serial) |*open| open else return;
         try driver.progress(mc.io);
     }
@@ -570,10 +564,8 @@ pub const micro = struct {
         }
     }
 
-    pub fn MicroController(state: *State) !void {
-        _ = state;
+    pub fn MicroController(_: *MicroControllerContext) !void {
         // Linux serial TX is submitted from `AsyncWaitQueue.flush` after the tick.
-        // SimulationWorldTick reads state.control.thrusters directly.
     }
 };
 
@@ -1143,19 +1135,19 @@ pub const sensors = struct {
     };
 
     /// Points `sensor.rgb` at the newest driver buffer without copying it.
-    pub fn captureV4l2Frame(sensor: *sensor_types.SensorContext, v4l2: *sensor_types.V4l2Data) !void {
+    pub fn captureV4l2Frame(sensor: *Sensor, v4l2: *sensor_types.V4l2Data) !void {
         const ready = if (nano_enabled) try acquireNanoPair(sensor, v4l2, true) else try acquireCameraFrame(sensor, v4l2, true);
         if (!ready) return error.V4l2Timeout;
     }
 
-    fn acquireCameraFrame(sensor: *sensor_types.SensorContext, v4l2: *sensor_types.V4l2Data, comptime blocking: bool) !bool {
+    fn acquireCameraFrame(sensor: *Sensor, v4l2: *sensor_types.V4l2Data, comptime blocking: bool) !bool {
         if (!v4l2_enabled) return error.ZedCameraNotBuilt;
         const frame = (try dequeueFrame(v4l2, .yuyv, blocking)) orelse return false;
         if (publishFrame(v4l2, &sensor.rgb, frame)) |old| try zed.enqueue(v4l2.fd, old);
         return true;
     }
 
-    fn acquireNanoPair(sensor: *sensor_types.SensorContext, left: *sensor_types.V4l2Data, comptime blocking: bool) !bool {
+    fn acquireNanoPair(sensor: *Sensor, left: *sensor_types.V4l2Data, comptime blocking: bool) !bool {
         if (!nano_enabled) return error.ZedNanoNotBuilt;
         const right = if (sensor.right) |*eye| eye else return error.CameraNotConfigured;
         if (left.pending == null) left.pending = try dequeueFrame(left, .ba10, blocking);
@@ -1231,9 +1223,9 @@ pub const sensors = struct {
         return v4l2;
     }
 
-    fn openV4l2(sensor: *sensor_types.SensorContext, device_path: []const u8) !void {
+    fn openV4l2(sensor: *Sensor, device_path: []const u8) !void {
         if (!zed_enabled) return error.ZedCameraNotBuilt;
-        sensor.platform_data = .{ .Linux = v4l2FromDevice(try zed.ZedV4l2.open(device_path)) };
+        sensor.v4l2 = v4l2FromDevice(try zed.ZedV4l2.open(device_path));
     }
 
     fn cardLooksLikeZedx(card: [32]u8) bool {
@@ -1264,38 +1256,38 @@ pub const sensors = struct {
         return error.ZedXCameraNotFound;
     }
 
-    fn openNano(sensor: *sensor_types.SensorContext) !void {
+    fn openNano(sensor: *Sensor) !void {
         if (!nano_enabled) return error.ZedNanoNotBuilt;
         var left_path: [256]u8 = undefined;
         var right_path: [256]u8 = undefined;
         const lens = try findZedxNodes(&left_path, &right_path);
-        sensor.platform_data = .{ .Linux = v4l2FromDevice(try zed.ZedV4l2.openBayer(left_path[0..lens.left_len])) };
+        sensor.v4l2 = v4l2FromDevice(try zed.ZedV4l2.openBayer(left_path[0..lens.left_len]));
         errdefer zed.close(
-            sensor.platform_data.Linux.fd,
-            sensor.platform_data.Linux.buffers[0..sensor.platform_data.Linux.buffer_len],
-            sensor.platform_data.Linux.streaming,
+            sensor.v4l2.fd,
+            sensor.v4l2.buffers[0..sensor.v4l2.buffer_len],
+            sensor.v4l2.streaming,
         );
         sensor.right = v4l2FromDevice(try zed.ZedV4l2.openBayer(right_path[0..lens.right_len]));
     }
 
-    pub fn init(state: *State) !void {
-        state.sensor = .{ .platform_data = .{ .Linux = .{} } };
+    pub fn init(sensor: *Sensor) !void {
+        sensor.* = .{};
         if (comptime !v4l2_enabled) return;
         if (comptime nano_enabled) {
-            try openNano(&state.sensor);
-            errdefer deinit(state);
+            try openNano(sensor);
+            errdefer deinit(sensor);
             linux_spsc = try zed_spsc.Device.open();
-            state.sensor.imu_spsc_fd = linux_spsc.?.fd;
+            sensor.imu_spsc_fd = linux_spsc.?.fd;
         } else {
-            try openV4l2(&state.sensor, context.Configuration.camera_device);
-            errdefer deinit(state);
+            try openV4l2(sensor, Configuration.camera_device);
+            errdefer deinit(sensor);
             linux_imu = try zed_hid.Device.open();
-            state.sensor.imu_hid_fd = linux_imu.?.fd;
+            sensor.imu_hid_fd = linux_imu.?.fd;
         }
     }
 
-    pub fn deinit(state: *State) void {
-        const v4l2 = &state.sensor.platform_data.Linux;
+    pub fn deinit(sensor: *Sensor) void {
+        const v4l2 = &sensor.v4l2;
         if (linux_imu) |*imu| {
             imu.close();
             linux_imu = null;
@@ -1304,21 +1296,21 @@ pub const sensors = struct {
             imu.close();
             linux_spsc = null;
         }
-        state.sensor.imu_hid_fd = -1;
-        state.sensor.imu_spsc_fd = -1;
-        if (state.sensor.right) |*right| {
+        sensor.imu_hid_fd = -1;
+        sensor.imu_spsc_fd = -1;
+        if (sensor.right) |*right| {
             if (v4l2_enabled) zed.close(right.fd, right.buffers[0..right.buffer_len], right.streaming);
-            state.sensor.right = null;
+            sensor.right = null;
         }
         if (v4l2_enabled) zed.close(v4l2.fd, v4l2.buffers[0..v4l2.buffer_len], v4l2.streaming);
     }
 
-    pub fn acquireCamera(state: *State) !bool {
-        const v4l2 = &state.sensor.platform_data.Linux;
-        return if (nano_enabled) acquireNanoPair(&state.sensor, v4l2, false) else acquireCameraFrame(&state.sensor, v4l2, false);
+    pub fn acquireCamera(sensor: *Sensor) !bool {
+        const v4l2 = &sensor.v4l2;
+        return if (nano_enabled) acquireNanoPair(sensor, v4l2, false) else acquireCameraFrame(sensor, v4l2, false);
     }
 
-    pub fn acquireImu(state: *State) !bool {
+    pub fn acquireImu(sensor: *Sensor) !bool {
         if (comptime !v4l2_enabled) return false;
         const sample = if (comptime nano_enabled) sample: {
             const imu = if (linux_spsc) |*device| device else return error.ImuNotConfigured;
@@ -1334,7 +1326,7 @@ pub const sensors = struct {
             };
         };
         const measurement = sample orelse return false;
-        const buffer = &state.sensor.imu_buffer;
+        const buffer = &sensor.imu_buffer;
         if (buffer.len == buffer.items.len) {
             std.mem.copyForwards(sensor_types.ImuSample, buffer.items[0 .. buffer.len - 1], buffer.items[1..]);
             buffer.len -= 1;
@@ -1343,38 +1335,36 @@ pub const sensors = struct {
         return true;
     }
 
-    pub fn consumeImu(state: *State) void {
-        sensor_types.consumeImu(state);
+    pub fn consumeImu(sensor: *Sensor) void {
+        sensor_types.consumeImu(sensor);
     }
 
-    pub fn cameraFd(state: *const State) !std.posix.fd_t {
-        if (state.sensor.platform_data != .Linux) return error.CameraNotConfigured;
-        const fd = state.sensor.platform_data.Linux.fd;
+    pub fn cameraFd(sensor: *const Sensor) !std.posix.fd_t {
+        const fd = sensor.v4l2.fd;
         return if (fd >= 0) fd else error.CameraNotConfigured;
     }
 
-    pub fn cameraRightFd(state: *const State) ?std.posix.fd_t {
-        const right = if (state.sensor.right) |*eye| eye else return null;
+    pub fn cameraRightFd(sensor: *const Sensor) ?std.posix.fd_t {
+        const right = if (sensor.right) |*eye| eye else return null;
         return if (right.fd >= 0) right.fd else null;
     }
 
-    pub fn cameraPollFd(state: *const State, right_eye: bool) ?std.posix.fd_t {
-        if (state.sensor.platform_data != .Linux) return null;
+    pub fn cameraPollFd(sensor: *const Sensor, right_eye: bool) ?std.posix.fd_t {
         const v4l2 = if (right_eye)
-            if (state.sensor.right) |*right| right else return null
+            if (sensor.right) |*right| right else return null
         else
-            &state.sensor.platform_data.Linux;
+            &sensor.v4l2;
         return if (v4l2.fd >= 0 and v4l2.pending == null) v4l2.fd else null;
     }
 
-    pub fn imuFd(state: *const State) ?std.posix.fd_t {
-        if (state.sensor.imu_spsc_fd >= 0) return state.sensor.imu_spsc_fd;
-        if (state.sensor.imu_hid_fd < 0) return null;
-        return state.sensor.imu_hid_fd;
+    pub fn imuFd(sensor: *const Sensor) ?std.posix.fd_t {
+        if (sensor.imu_spsc_fd >= 0) return sensor.imu_spsc_fd;
+        if (sensor.imu_hid_fd < 0) return null;
+        return sensor.imu_hid_fd;
     }
 
-    pub fn ReceiveSensor(state: *State) !void {
-        try captureV4l2Frame(&state.sensor, &state.sensor.platform_data.Linux);
-        state.sensor.imu_ok = false;
+    pub fn ReceiveSensor(sensor: *Sensor) !void {
+        try captureV4l2Frame(sensor, &sensor.v4l2);
+        sensor.imu_ok = false;
     }
 };

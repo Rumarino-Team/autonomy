@@ -4,12 +4,13 @@ const context = @import("../../Context.zig");
 const controller = @import("../../autonomy/controller/controller.zig");
 const perception = @import("../../autonomy/perception/perception.zig");
 
-const State = context.State;
 const Vector3 = context.Vector3;
 const Vector6 = context.Vector6;
 const ControlContext = controller.ControlContext;
 const VelocityPid = controller.VelocityPid;
 const OdometryPid = controller.OdometryPid;
+const mission = @import("../../autonomy/mission/missionv1.zig");
+const planning = @import("../../autonomy/planning/planning.zig");
 
 /// Hydrus thruster allocation: row i maps body wrench to thruster i.
 const hydrus_tam = [_]Vector6{
@@ -42,17 +43,20 @@ const hydrus_interaction = [6][3]f64{
 const hydrus_rotation_limit: Vector3 = .{ 0, 0, 100 };
 const camera_forward: Vector3 = .{ 0, 1, 0 };
 
-/// Resets every context and loads Hydrus tuning.
-pub fn initState(state: *State) void {
-    state.visualizer = .{};
-    state.networking = .{};
-    state.micro = .{};
-    state.sensor = .{ .platform_data = .{ .Simulation = .{} } };
-    state.control = std.mem.zeroes(ControlContext);
-    state.perception = std.mem.zeroes(perception.PerceptionContext);
-    state.perception.estimated_attitude = .{ 0, 0, 0, 1 };
-    state.mission = .{};
-    state.mission_exec = .{};
+/// Resets autonomy contexts and loads Hydrus tuning. Runtime IO fields stay with the runtime.
+pub fn initAutonomy(
+    control_ctx: *ControlContext,
+    perception_ctx: *perception.PerceptionContext,
+    planning_ctx: *planning.PlanningContext,
+    mission_ctx: *mission.MissionContext,
+    mission_exec: *mission.Executor,
+) void {
+    control_ctx.* = std.mem.zeroes(ControlContext);
+    perception_ctx.* = std.mem.zeroes(perception.PerceptionContext);
+    perception_ctx.estimated_attitude = .{ 0, 0, 0, 1 };
+    planning_ctx.* = .{};
+    mission_ctx.* = .{};
+    mission_exec.* = .{};
 
     const default_velocity_pid = VelocityPid{
         .kp = .{ 4.0, 4.0, 4.0, 2.0, 2.0, 2.0 },
@@ -61,7 +65,7 @@ pub fn initState(state: *State) void {
         .max_velocity = .{ 0.5, 0.5, 0.5, 0.6, 0.6, 0.6 },
     };
 
-    const control = &state.control;
+    const control = control_ctx;
     control.camera_forward = camera_forward;
     control.target_orientation = .{ 0, 0, 0, 1 };
     control.goal_dist_threshold = 1;
@@ -74,7 +78,7 @@ pub fn initState(state: *State) void {
     control.ibvs_interaction = @splat(@splat(0));
     control.ibvs_interaction[0..hydrus_interaction.len].* = hydrus_interaction;
     setAllocation(control, &hydrus_tam);
-    state.mission.mission_id = .prequalify_robosub;
+    mission_ctx.mission_id = .prequalify_robosub;
 
     comptime assertRobot("hydrus", &hydrus_tam, hydrus_odometry, hydrus_interaction, hydrus_rotation_limit, camera_forward);
 }

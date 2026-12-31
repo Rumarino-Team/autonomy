@@ -1,85 +1,17 @@
-//! Simulated drivers: MuJoCo sensor samples, plus no-op networking and thruster serial.
+//! Simulated drivers: MuJoCo sensor samples for the simulation runtime.
 const std = @import("std");
 const math = @import("../math.zig");
 const context = @import("../Context.zig");
-const State = context.State;
 const sensor_types = @import("sensors.zig");
-const protocol = @import("microcontroller/protocol.zig");
-const simulator_enabled = @import("build_options").simulator;
-const SimulationWorld = @import("../simulator/SimulationWorld.zig");
+const SimulationWorld = @import("SimulationWorld.zig");
 const SimSession = SimulationWorld.SimulationWorldContext;
-const abi = @import("../simulator/Abi.zig");
+const abi = @import("Abi.zig");
 const runtime = abi.runtime;
 const compile = abi.compile;
-
-pub const networking = struct {
-    pub const NetworkingContext = struct {
-        io: std.Io = undefined,
-        socket: ?std.Io.net.Socket = null,
-        ip_address: std.Io.net.IpAddress = undefined,
-        received_packets: u32 = 0,
-        send_errors: u32 = 0,
-    };
-
-    pub fn init(state: *State, io: std.Io) !void {
-        state.networking = .{ .io = io };
-    }
-
-    pub fn deinit(state: *State) void {
-        state.networking.socket = null;
-    }
-
-    pub fn pollData(_: *State) !void {}
-
-    pub fn sendData(_: *const State) !void {}
-
-    pub fn Networking(_: *State) !void {}
-};
-
-pub const micro = struct {
-    pub const MicroControllerContext = struct {
-        io: std.Io = undefined,
-        serial: ?void = null,
-        tx_buffer: [protocol.ThrusterCommand.size]u8 = undefined,
-        reply: [protocol.max_reply_size]u8 = undefined,
-        reply_len: u8 = 0,
-        ready: bool = false,
-        last_error: ?protocol.ErrorCode = null,
-        debug_last_error_detail: u8 = 0,
-        debug_sent_commands: u32 = 0,
-        debug_skipped_commands: u32 = 0,
-        debug_bad_replies: u32 = 0,
-    };
-
-    pub fn init(state: *State, io: std.Io) !void {
-        state.micro = .{ .io = io };
-    }
-
-    pub fn deinit(_: *State) void {}
-
-    pub fn sendThrusters(_: *State) !void {}
-    pub fn pollReply(_: *State) !void {}
-    pub fn pollHandle(_: *const State) ?std.os.linux.fd_t {
-        return null;
-    }
-    pub fn txBusy(_: *const State) bool {
-        return false;
-    }
-    pub fn progressTx(_: *State) !void {}
-
-    pub fn MicroController(_: *State) !void {
-        // SimulationWorldTick reads state.control.thrusters directly.
-    }
-};
+const Sensor = sensor_types.SimulatedSensorContext;
 
 pub const sensors = struct {
     pub fn captureSimulation(sim: *sensor_types.SensorSimulatedData, world: *const SimSession) !void {
-        if (comptime !simulator_enabled) return error.SimulatorNotBuilt;
-        return captureSimulationEnabled(sim, world);
-    }
-
-    fn captureSimulationEnabled(sim: *sensor_types.SensorSimulatedData, world: *const SimSession) !void {
-        if (comptime !simulator_enabled) return error.SimulatorNotBuilt;
         if (!world.live) return error.SimulationNotInitialized;
         if (sim.samples.len != world.sensor_len) return error.SensorScratchMissing;
 
@@ -91,6 +23,8 @@ pub const sensors = struct {
         sim.accel = @splat(0);
         sim.gyro = @splat(0);
         sim.imu_quat = .{ 0, 0, 0, 1 };
+        sim.linear_velocity = @splat(0);
+        sim.tick_duration = 0;
         sim.pressure_depth = 0;
         sim.pressure_depth_ok = false;
         sim.ground_truth = .{};
@@ -129,10 +63,11 @@ pub const sensors = struct {
             };
             sim.ground_truth.objects_len += 1;
         }
+        sim.tick_duration = SimulationWorld.tickDuration(world);
+        sim.linear_velocity = SimulationWorld.fromAbi3(world.states[0].linear_vel);
     }
 
     fn initSimulation(sim: *sensor_types.SensorSimulatedData, world: *const SimSession) !void {
-        if (comptime !simulator_enabled) return error.SimulatorNotBuilt;
         if (!world.live) return error.SimulationNotInitialized;
         sim.samples = try world.allocator.alloc(runtime.SensorSample, world.sensor_len);
         errdefer world.allocator.free(sim.samples);
@@ -141,7 +76,6 @@ pub const sensors = struct {
     }
 
     fn deinitSimulation(sim: *sensor_types.SensorSimulatedData, allocator: std.mem.Allocator) void {
-        if (comptime !simulator_enabled) return;
         if (sim.detections.len != 0) allocator.free(sim.detections);
         if (sim.samples.len != 0) allocator.free(sim.samples);
         sim.samples = &.{};
@@ -150,7 +84,6 @@ pub const sensors = struct {
 
     /// Samples every due robot sensor from `world`, then assembles the body-frame observation.
     fn sampleWorld(sim: *sensor_types.SensorSimulatedData, world: *const SimSession) !runtime.Observation {
-        if (comptime !simulator_enabled) return error.SimulatorNotBuilt;
         const bodies = world.states;
         const previous_linear = world.previous_linear;
         const previous_angular = world.previous_angular;
@@ -318,7 +251,6 @@ pub const sensors = struct {
         objects: []runtime.Detection,
         mount: runtime.Pose,
     ) []const runtime.Detection {
-        if (comptime !simulator_enabled) return &.{};
         @setFloatMode(.strict);
         var count: usize = 0;
         const inverse = math.quaternionConjugate(mount.quat);
@@ -356,7 +288,6 @@ pub const sensors = struct {
     }
 
     fn timestep(world: *const SimSession) f64 {
-        if (comptime !simulator_enabled) return 0;
         return @as(f64, @floatFromInt(world.dt_numerator)) / @as(f64, @floatFromInt(world.dt_denominator));
     }
 
@@ -373,20 +304,19 @@ pub const sensors = struct {
     }
 
 
-    pub fn init(state: *State) !void {
-        state.sensor = .{ .platform_data = .{ .Simulation = .{} } };
-        const sim = &state.sensor.platform_data.Simulation;
-        try initSimulation(sim, &state.simulator);
-        try captureSimulation(sim, &state.simulator);
-        try publishSimulationImu(&state.sensor);
+    pub fn init(sensor: *Sensor, world: *const SimSession) !void {
+        sensor.* = .{};
+        try initSimulation(&sensor.data, world);
+        try captureSimulation(&sensor.data, world);
+        try publishSimulationImu(sensor);
     }
 
-    pub fn deinit(state: *State) void {
-        deinitSimulation(&state.sensor.platform_data.Simulation, state.simulator.allocator);
+    pub fn deinit(sensor: *Sensor, allocator: std.mem.Allocator) void {
+        deinitSimulation(&sensor.data, allocator);
     }
 
-    fn publishSimulationImu(sensor: *sensor_types.SensorContext) !void {
-        const simulation_data = sensor.platform_data.Simulation;
+    fn publishSimulationImu(sensor: *Sensor) !void {
+        const simulation_data = sensor.data;
         try sensor.imu_buffer.append(.{
             .linear_acceleration = simulation_data.accel,
             .angular_velocity = simulation_data.gyro,
@@ -398,33 +328,13 @@ pub const sensors = struct {
         sensor.imu_ok = true;
     }
 
-    pub fn acquireCamera(_: *State) !bool {
-        return false;
+    pub fn consumeImu(sensor: *Sensor) void {
+        sensor_types.consumeImu(sensor);
     }
 
-    pub fn acquireImu(_: *State) !bool {
-        return false;
-    }
-
-    pub fn consumeImu(state: *State) void {
-        sensor_types.consumeImu(state);
-    }
-
-    pub fn cameraFd(_: *const State) !std.posix.fd_t {
-        return error.CameraNotConfigured;
-    }
-
-    pub fn cameraPollFd(_: *const State, _: bool) ?std.posix.fd_t {
-        return null;
-    }
-
-    pub fn imuFd(_: *const State) ?std.posix.fd_t {
-        return null;
-    }
-
-    pub fn ReceiveSensor(state: *State) !void {
-        state.sensor.imu_buffer.reset();
-        try captureSimulation(&state.sensor.platform_data.Simulation, &state.simulator);
-        try publishSimulationImu(&state.sensor);
+    pub fn ReceiveSensor(sensor: *Sensor, world: *const SimSession) !void {
+        sensor.imu_buffer.reset();
+        try captureSimulation(&sensor.data, world);
+        try publishSimulationImu(sensor);
     }
 };

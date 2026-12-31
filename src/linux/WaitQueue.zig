@@ -1,46 +1,28 @@
 const std = @import("std");
 const context = @import("../Context.zig");
-const build = @import("build_options");
-const drivers = if (build.simulator)
-    @import("../drivers/SimulatedDrivers.zig")
-else
-    @import("../drivers/LinuxDrivers.zig");
+const linux_context = @import("Context.zig");
+const drivers = @import("io.zig");
 const sensors = drivers.sensors;
 const networking = drivers.networking;
 const micro = drivers.micro;
-const timer = if (build.simulator) struct {} else drivers.timer;
-const State = context.State;
+const timer = drivers.timer;
+const State = linux_context.State;
 
 pub fn init(state: *State) !void {
-    if (comptime context.Configuration.linux_io) {
-        state.wait_queue = try LinuxQueue.init(context.Configuration.waiting_policy);
-    }
+    state.wait_queue = try LinuxQueue.init(linux_context.Configuration.waiting_policy);
 }
 
 pub fn deinit(state: *State) void {
-    if (comptime context.Configuration.linux_io) {
-        if (state.wait_queue) |*queue| queue.deinit();
-        state.wait_queue = null;
-    }
+    if (state.wait_queue) |*queue| queue.deinit();
+    state.wait_queue = null;
 }
 
 pub fn wait(state: *State) !void {
-    switch (context.Configuration.platform) {
-        .LinuxJetson, .LinuxLaptop => try LinuxQueue.wait(state),
-        .LinuxSimulator, .SimFuzzing => {
-            const simulation = @import("../simulator/SimulationWorld.zig");
-            try simulation.SimulationWorldTick(state);// TODO : This defenitly should not be here
-            try sensors.ReceiveSensor(state);// TODO: This is very confusing is not clear what its happening at first glance we need to refactor this
-            sensors.consumeImu(state); // TODO: Same thing here
-        },
-    }
+    try LinuxQueue.wait(state);
 }
 
 pub fn flush(state: *State) !void {
-    switch (context.Configuration.platform) {
-        .LinuxJetson, .LinuxLaptop => try LinuxQueue.flush(state),
-        .LinuxSimulator, .SimFuzzing => {},
-    }
+    try LinuxQueue.flush(state);
 }
 
 pub const Event = enum {
@@ -95,15 +77,15 @@ pub const LinuxQueue = struct {
 
     /// Submits this tick's outgoing serial and UDP work after compute.
     pub fn flush(state: *State) !void {
-        try micro.sendThrusters(state);
-        try networking.sendData(state);
+        try micro.sendThrusters(&state.micro, &state.control.thrusters);
+        try networking.sendData(&state.networking, &state.perception);
     }
 
     pub fn wait(state: *State) !void {
         const queue = if (state.wait_queue) |*open| open else return error.WaitQueueNotInitialized;
         switch (queue.policy) {
-            .Camera => _ = try sensors.cameraFd(state),
-            .IMU => if (sensors.imuFd(state) == null) return error.ImuNotConfigured,
+            .Camera => _ = try sensors.cameraFd(&state.sensor),
+            .IMU => if (sensors.imuFd(&state.sensor) == null) return error.ImuNotConfigured,
             .Timer => {},
         }
 
@@ -126,7 +108,7 @@ pub const LinuxQueue = struct {
                 }
             }
             if (ready) {
-                sensors.consumeImu(state);
+                sensors.consumeImu(&state.sensor);
                 return;
             }
         }
@@ -134,15 +116,15 @@ pub const LinuxQueue = struct {
 
     fn armDrivers(queue: *LinuxQueue, state: *const State) !void {
         try queue.arm(.timer, queue.timer, linux.POLL.IN);
-        try queue.arm(.camera, sensors.cameraPollFd(state, false), linux.POLL.IN);
-        try queue.arm(.right, sensors.cameraPollFd(state, true), linux.POLL.IN);
-        try queue.arm(.imu, sensors.imuFd(state), linux.POLL.IN);
+        try queue.arm(.camera, sensors.cameraPollFd(&state.sensor, false), linux.POLL.IN);
+        try queue.arm(.right, sensors.cameraPollFd(&state.sensor, true), linux.POLL.IN);
+        try queue.arm(.imu, sensors.imuFd(&state.sensor), linux.POLL.IN);
         if (state.networking.socket) |socket| {
             try queue.arm(.udp_rx, socket.handle, linux.POLL.IN);
         }
-        if (micro.pollHandle(state)) |handle| {
+        if (micro.pollHandle(&state.micro)) |handle| {
             try queue.arm(.micro_rx, handle, linux.POLL.IN);
-            if (micro.txBusy(state)) try queue.arm(.micro_tx, handle, linux.POLL.OUT);
+            if (micro.txBusy(&state.micro)) try queue.arm(.micro_tx, handle, linux.POLL.OUT);
         }
     }
 
@@ -165,14 +147,14 @@ pub const LinuxQueue = struct {
 
         switch (event) {
             .timer => return if (try timer.read(queue.timer.?)) .timer else null,
-            .camera, .right => return if (try sensors.acquireCamera(state)) .camera else null,
-            .imu => return if (try sensors.acquireImu(state)) .imu else null,
-            .udp_rx => networking.pollData(state) catch |err| switch (err) {
+            .camera, .right => return if (try sensors.acquireCamera(&state.sensor)) .camera else null,
+            .imu => return if (try sensors.acquireImu(&state.sensor)) .imu else null,
+            .udp_rx => networking.pollData(&state.networking, &state.control) catch |err| switch (err) {
                 error.Invalid => {},
                 else => return err,
             },
-            .micro_rx => try micro.pollReply(state),
-            .micro_tx => try micro.progressTx(state),
+            .micro_rx => try micro.pollReply(&state.micro),
+            .micro_tx => try micro.progressTx(&state.micro),
         }
         return null;
     }

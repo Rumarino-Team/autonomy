@@ -38,7 +38,7 @@ pub fn build(b: *std.Build) !void {
     if (v4l2_capture) {
         exe.root_module.link_libc = true;
         const v4l2_c = b.addTranslateC(.{
-            .root_source_file = b.path("src/drivers/camera/v4l2.h"),
+            .root_source_file = b.path("src/linux/camera/v4l2.h"),
             .target = target,
             .optimize = optimize,
             .link_libc = true,
@@ -147,7 +147,7 @@ pub fn build(b: *std.Build) !void {
     test_step.dependOn(&run_exe_tests.step);
 
     const protocol_tests = b.addTest(.{ .root_module = b.createModule(.{
-        .root_source_file = b.path("src/drivers/microcontroller/protocol.zig"),
+        .root_source_file = b.path("src/protocol.zig"),
         .target = target,
         .optimize = optimize,
     }) });
@@ -216,7 +216,7 @@ pub fn build(b: *std.Build) !void {
         .name = "proteus",
         .use_llvm = true,
         .root_module = b.createModule(.{
-            .root_source_file = b.path("src/mcu_main.zig"),
+            .root_source_file = b.path("src/mcu/main.zig"),
             .target = proteus_target,
             .optimize = .ReleaseSmall,
             .single_threaded = true,
@@ -225,7 +225,7 @@ pub fn build(b: *std.Build) !void {
             .pic = false,
             .imports = &.{.{
                 .name = "proteus_protocol",
-                .module = b.createModule(.{ .root_source_file = b.path("src/drivers/microcontroller/protocol.zig") }),
+                .module = b.createModule(.{ .root_source_file = b.path("src/protocol.zig") }),
             }},
         }),
     });
@@ -241,6 +241,20 @@ pub fn build(b: *std.Build) !void {
     const proteus_step = b.step("proteus", "Build the Proteus ATmega328P Zig firmware");
     proteus_step.dependOn(&install_proteus_elf.step);
     proteus_step.dependOn(&install_proteus_hex.step);
+
+    const replay_exe = b.addExecutable(.{
+        .name = "replay",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/replay_main.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    replay_exe.root_module.addOptions("build_options", build_options);
+    replay_exe.root_module.link_libc = true;
+    const replay_step = b.step("replay", "Build the replay runtime (playback not implemented yet)");
+    const install_replay = b.addInstallArtifact(replay_exe, .{});
+    replay_step.dependOn(&install_replay.step);
 
     if (nn) {
         exe.root_module.addCSourceFile(.{

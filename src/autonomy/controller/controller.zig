@@ -1,6 +1,6 @@
 const context = @import("../../Context.zig");
 const math = @import("../../math.zig");
-const State = context.State;
+const perception_mod = @import("../perception/perception.zig");
 
 pub const Vector2 = context.Vector2;
 pub const Vector3 = context.Vector3;
@@ -87,35 +87,39 @@ pub const ControlContext = struct {
 
 const zero3: math.Vector3f = @splat(0);
 
-pub fn control(state: *State) !void {
+pub fn control(
+    control_ctx: *ControlContext,
+    perception: *const perception_mod.PerceptionContext,
+    thruster_control: bool,
+) !void {
     // Direct Control of the Thusters bypass Controller algoritms
-    if (state.mission.mission_id == .thruster_control) {
-        state.control.thrusters = state.control.commanded_thrusters;
+    if (thruster_control) {
+        control_ctx.thrusters = control_ctx.commanded_thrusters;
     } else {
-        _ = controlUpdate(state);
+        _ = controlUpdate(control_ctx, perception);
     }
 }
 
 /// Updates the controller state and writes `control_ctx.thrusters`.
-pub fn controlUpdate(state: *State) []f64 {
+pub fn controlUpdate(control_ctx: *ControlContext, perception: *const perception_mod.PerceptionContext) []f64 {
 
     // VisualCommand
     //VECTORIZATION OF THE DATA
     const desired: math.Quaternionf = .{ //TODO this is not a quaternion but is a f32 simd vector we need to change the type
-        state.control.target_ibvs_camera_vector.cx,
-        state.control.target_ibvs_camera_vector.cy,
-        state.control.target_ibvs_camera_vector.height,
+        control_ctx.target_ibvs_camera_vector.cx,
+        control_ctx.target_ibvs_camera_vector.cy,
+        control_ctx.target_ibvs_camera_vector.height,
         0,
     };
     const measured: math.Quaternionf = .{ //TODO same thing
-        state.control.current_ibvs_state.cx,
-        state.control.current_ibvs_state.cy,
-        state.control.current_ibvs_state.height,
+        control_ctx.current_ibvs_state.cx,
+        control_ctx.current_ibvs_state.cy,
+        control_ctx.current_ibvs_state.height,
         0,
     };
     const deadband: math.Quaternionf = .{ //TODO: Same Thing
-        state.control.ibvs_center_deadband,
-        state.control.ibvs_center_deadband,
+        control_ctx.ibvs_center_deadband,
+        control_ctx.ibvs_center_deadband,
         -1,
         0,
     };
@@ -125,7 +129,7 @@ pub fn controlUpdate(state: *State) []f64 {
     const ibvs_err: [context.IBVSDOF]f64 = .{ image_error[0], image_error[1], image_error[2] };
     var ibvs_rows: [math.interaction_output_len][]const f64 = undefined;
     inline for (0..math.interaction_output_len) |i| {
-        ibvs_rows[i] = state.control.ibvs_interaction[i][0..context.IBVSDOF];
+        ibvs_rows[i] = control_ctx.ibvs_interaction[i][0..context.IBVSDOF];
     }
     const mapped = math.mapInteraction(&ibvs_rows, &ibvs_err) catch unreachable;
 
@@ -133,20 +137,20 @@ pub fn controlUpdate(state: *State) []f64 {
     // IBVS body command from the interaction map: X Y Z roll pitch yaw
     const ibvs_translation: math.Vector3f = .{ mapped[0], mapped[1], mapped[2] };
     const ibvs_rotation: math.Vector3f = .{ mapped[3], mapped[4], mapped[5] };
-    const ibvs_ok: context.AxisOk = @splat(state.perception.seen_objects_len > 0);
+    const ibvs_ok: context.AxisOk = @splat(perception.seen_objects_len > 0);
 
     // SLAM tracking error, body frame
-    const world_to_body = math.quaternionConjugate(state.perception.estimated_attitude);
-    const slam_translation = math.quaternionRotate(world_to_body, state.control.target_position - state.perception.estimated_position);
-    const slam_rotation = math.quaternionToRotationVector(math.quaternionMul(world_to_body, state.control.target_orientation));
-    const target_velocity_body = math.quaternionRotate(world_to_body, state.control.target_velocity);
-    const estimated_velocity_body = math.quaternionRotate(world_to_body, state.perception.estimated_velocity);
-    const position_ok = state.perception.position_ok;
-    const attitude_ok = state.perception.attitude_ok;
+    const world_to_body = math.quaternionConjugate(perception.estimated_attitude);
+    const slam_translation = math.quaternionRotate(world_to_body, control_ctx.target_position - perception.estimated_position);
+    const slam_rotation = math.quaternionToRotationVector(math.quaternionMul(world_to_body, control_ctx.target_orientation));
+    const target_velocity_body = math.quaternionRotate(world_to_body, control_ctx.target_velocity);
+    const estimated_velocity_body = math.quaternionRotate(world_to_body, perception.estimated_velocity);
+    const position_ok = perception.position_ok;
+    const attitude_ok = perception.attitude_ok;
 
     // Direct translation command
-    const direct_ok: context.AxisOk = @splat(state.control.direct_controlled_translation != null);
-    const direct_translation = state.control.direct_controlled_translation orelse zero3;
+    const direct_ok: context.AxisOk = @splat(control_ctx.direct_controlled_translation != null);
+    const direct_translation = control_ctx.direct_controlled_translation orelse zero3;
 
     // Greedy per-axis composition, highest priority first: direct > SLAM > IBVS > 0
     const translation = @select(f64, direct_ok, direct_translation,
@@ -157,12 +161,12 @@ pub fn controlUpdate(state: *State) []f64 {
     // SLAM axes have a measured velocity; direct and IBVS axes do not.
     const velocity_ok = @select(bool, direct_ok, @as(context.AxisOk, @splat(false)), position_ok);
 
-    const thrust_direction = state.control.force_directions;
-    const moments = state.control.moment_directions;
-    const odom = state.control.odometry;
-    const vel = state.control.velocity_pid;
+    const thrust_direction = control_ctx.force_directions;
+    const moments = control_ctx.moment_directions;
+    const odom = control_ctx.odometry;
+    const vel = control_ctx.velocity_pid;
     // Zero on the first frame: no integral, no derivative.
-    const dt = state.perception.delta_time;
+    const dt = perception.delta_time;
     const dt_v: math.Vector3f = @splat(if (dt > 0) dt else 0);
     const linear_lanes = [3]i32{ 0, 1, 2 };
     const angular_lanes = [3]i32{ 3, 4, 5 };
@@ -170,7 +174,7 @@ pub fn controlUpdate(state: *State) []f64 {
     // Translation. Axes with a measured velocity run the cascade: odometry.kp turns position error into a
     // velocity setpoint around target_velocity, and velocity_pid turns the velocity error into force.
     // Axes without one keep the position PID straight to force. Integrals only accumulate what the thrusters can produce.
-    state.control.force_error = translation;
+    control_ctx.force_error = translation;
     const translation_pid_result: math.Vector3f = blk: {
         const position_kp = @shuffle(f64, odom.kp, undefined, linear_lanes);
         const position_ki = @shuffle(f64, odom.ki, undefined, linear_lanes);
@@ -183,33 +187,33 @@ pub fn controlUpdate(state: *State) []f64 {
         // Cascade
         const velocity_setpoint = @max(@min(target_velocity_body + position_kp * translation, max_velocity), -max_velocity);
         const velocity_error = @select(f64, velocity_ok, velocity_setpoint - estimated_velocity_body, zero3);
-        const velocity_prev = @shuffle(f64, state.control.velocity_prev_err, undefined, linear_lanes);
+        const velocity_prev = @shuffle(f64, control_ctx.velocity_prev_err, undefined, linear_lanes);
         const velocity_sum = @select(f64, velocity_ok,
-            @shuffle(f64, state.control.velocity_sum_err, undefined, linear_lanes) + thrust_direction.alongThrust(velocity_error) * dt_v,
+            @shuffle(f64, control_ctx.velocity_sum_err, undefined, linear_lanes) + thrust_direction.alongThrust(velocity_error) * dt_v,
             zero3);
         const velocity_rate: math.Vector3f = if (dt > 0) (velocity_error - velocity_prev) / dt_v else zero3;
         const cascade_force = velocity_kp * velocity_error + velocity_ki * velocity_sum + velocity_kd * velocity_rate;
 
         // Position PID for axes without velocity
-        const position_prev = @shuffle(f64, state.control.pose_prev_err, undefined, linear_lanes);
+        const position_prev = @shuffle(f64, control_ctx.pose_prev_err, undefined, linear_lanes);
         const position_sum = @select(f64, velocity_ok,
             zero3,
-            @shuffle(f64, state.control.pose_sum_err, undefined, linear_lanes) + thrust_direction.alongThrust(translation) * dt_v);
+            @shuffle(f64, control_ctx.pose_sum_err, undefined, linear_lanes) + thrust_direction.alongThrust(translation) * dt_v);
         const position_rate: math.Vector3f = if (dt > 0) (translation - position_prev) / dt_v else zero3;
         const position_force = position_kp * translation + position_ki * position_sum + position_kd * position_rate;
 
-        var pose_sum_err: [context.DOF6]f64 = state.control.pose_sum_err;
-        var pose_prev_err: [context.DOF6]f64 = state.control.pose_prev_err;
-        var velocity_sum_err: [context.DOF6]f64 = state.control.velocity_sum_err;
-        var velocity_prev_err: [context.DOF6]f64 = state.control.velocity_prev_err;
+        var pose_sum_err: [context.DOF6]f64 = control_ctx.pose_sum_err;
+        var pose_prev_err: [context.DOF6]f64 = control_ctx.pose_prev_err;
+        var velocity_sum_err: [context.DOF6]f64 = control_ctx.velocity_sum_err;
+        var velocity_prev_err: [context.DOF6]f64 = control_ctx.velocity_prev_err;
         pose_sum_err[0..3].* = position_sum;
         pose_prev_err[0..3].* = translation;
         velocity_sum_err[0..3].* = velocity_sum;
         velocity_prev_err[0..3].* = velocity_error;
-        state.control.pose_sum_err = pose_sum_err;
-        state.control.pose_prev_err = pose_prev_err;
-        state.control.velocity_sum_err = velocity_sum_err;
-        state.control.velocity_prev_err = velocity_prev_err;
+        control_ctx.pose_sum_err = pose_sum_err;
+        control_ctx.pose_prev_err = pose_prev_err;
+        control_ctx.velocity_sum_err = velocity_sum_err;
+        control_ctx.velocity_prev_err = velocity_prev_err;
 
         break :blk @select(f64, velocity_ok, cascade_force, position_force);
     };
@@ -219,8 +223,8 @@ pub fn controlUpdate(state: *State) []f64 {
         thrust_direction,
         moments,
         translation_pid_result,
-        state.control.rotation_limit,
-        state.control.camera_forward,
+        control_ctx.rotation_limit,
+        control_ctx.camera_forward,
     );
     const desired_tilt: math.Vector3f = if (coverage.tilt) |tilt|
         tilt.axis * @as(math.Vector3f, @splat(tilt.angle))
@@ -230,20 +234,20 @@ pub fn controlUpdate(state: *State) []f64 {
     // Slew tilt_correction at 0.8 rad/s so the attitude loop does not see a step. No dt means hold.
     if (dt > 0) {
         const tilt_step = 0.8 * dt;
-        const tilt_delta = desired_tilt - state.control.tilt_correction;
+        const tilt_delta = desired_tilt - control_ctx.tilt_correction;
         const tilt_delta_len = math.length3f(tilt_delta);
-        state.control.tilt_correction = if (tilt_delta_len <= tilt_step or tilt_delta_len <= 1e-6)
+        control_ctx.tilt_correction = if (tilt_delta_len <= tilt_step or tilt_delta_len <= 1e-6)
             desired_tilt
         else
-            state.control.tilt_correction + tilt_delta * @as(math.Vector3f, @splat(tilt_step / tilt_delta_len));
+            control_ctx.tilt_correction + tilt_delta * @as(math.Vector3f, @splat(tilt_step / tilt_delta_len));
     }
 
     // Compose the slewed tilt onto the attitude error: q_err' = q_err * q_tilt, both body frame.
     const rotation_ok = @select(bool, attitude_ok, attitude_ok, ibvs_ok);
     var attitude_error = rotation;
-    const tilt_len = math.length3f(state.control.tilt_correction);
+    const tilt_len = math.length3f(control_ctx.tilt_correction);
     if (tilt_len > 1e-4) {
-        const tilt_q = math.forwardRotation(state.control.tilt_correction, tilt_len) catch math.identity;
+        const tilt_q = math.forwardRotation(control_ctx.tilt_correction, tilt_len) catch math.identity;
         const rotation_len = math.length3f(rotation);
         const error_q = if (rotation_len > 1e-9)
             math.forwardRotation(rotation, rotation_len) catch math.identity
@@ -270,24 +274,24 @@ pub fn controlUpdate(state: *State) []f64 {
         const rate_kd = @shuffle(f64, vel.kd, undefined, angular_lanes);
         const max_rate = @shuffle(f64, vel.max_velocity, undefined, angular_lanes);
 
-        const rate_setpoint = @max(@min(state.control.target_angular_velocity + attitude_kp * attitude_error, max_rate), -max_rate);
-        const rate_error = rate_setpoint - state.perception.estimated_angular_velocity;
-        const rate_prev = @shuffle(f64, state.control.velocity_prev_err, undefined, angular_lanes);
-        const rate_sum = @shuffle(f64, state.control.velocity_sum_err, undefined, angular_lanes) + moments.alongThrust(rate_error) * dt_v;
+        const rate_setpoint = @max(@min(control_ctx.target_angular_velocity + attitude_kp * attitude_error, max_rate), -max_rate);
+        const rate_error = rate_setpoint - perception.estimated_angular_velocity;
+        const rate_prev = @shuffle(f64, control_ctx.velocity_prev_err, undefined, angular_lanes);
+        const rate_sum = @shuffle(f64, control_ctx.velocity_sum_err, undefined, angular_lanes) + moments.alongThrust(rate_error) * dt_v;
         const rate_rate: math.Vector3f = if (dt > 0) (rate_error - rate_prev) / dt_v else zero3;
 
-        var pose_sum_err: [context.DOF6]f64 = state.control.pose_sum_err;
-        var pose_prev_err: [context.DOF6]f64 = state.control.pose_prev_err;
-        var velocity_sum_err: [context.DOF6]f64 = state.control.velocity_sum_err;
-        var velocity_prev_err: [context.DOF6]f64 = state.control.velocity_prev_err;
+        var pose_sum_err: [context.DOF6]f64 = control_ctx.pose_sum_err;
+        var pose_prev_err: [context.DOF6]f64 = control_ctx.pose_prev_err;
+        var velocity_sum_err: [context.DOF6]f64 = control_ctx.velocity_sum_err;
+        var velocity_prev_err: [context.DOF6]f64 = control_ctx.velocity_prev_err;
         pose_sum_err[3..6].* = zero3;
         pose_prev_err[3..6].* = attitude_error;
         velocity_sum_err[3..6].* = rate_sum;
         velocity_prev_err[3..6].* = rate_error;
-        state.control.pose_sum_err = pose_sum_err;
-        state.control.pose_prev_err = pose_prev_err;
-        state.control.velocity_sum_err = velocity_sum_err;
-        state.control.velocity_prev_err = velocity_prev_err;
+        control_ctx.pose_sum_err = pose_sum_err;
+        control_ctx.pose_prev_err = pose_prev_err;
+        control_ctx.velocity_sum_err = velocity_sum_err;
+        control_ctx.velocity_prev_err = velocity_prev_err;
 
         break :blk rate_kp * rate_error + rate_ki * rate_sum + rate_kd * rate_rate;
     };
@@ -297,5 +301,5 @@ pub fn controlUpdate(state: *State) []f64 {
         force[0],            force[1],            force[2],
         rotation_command[0], rotation_command[1], rotation_command[2],
     };
-    return math.tamToThrusters(&state.control.tam, wrench, state.control.thrustor_saturate, 5.0, &state.control.thrusters);
+    return math.tamToThrusters(&control_ctx.tam, wrench, control_ctx.thrustor_saturate, 5.0, &control_ctx.thrusters);
 }
