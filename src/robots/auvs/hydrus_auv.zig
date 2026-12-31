@@ -1,5 +1,4 @@
 const std = @import("std");
-const math = @import("../../math.zig");
 const context = @import("../../Context.zig");
 const controller = @import("../../autonomy/controller/controller.zig");
 const perception = @import("../../autonomy/perception/perception.zig");
@@ -89,6 +88,6 @@ pub fn initAutonomy(
     control.odometry = odometry;
     control.ibvs_interaction = interaction;
     control.tam = tam;
-    control.force_directions = comptime math.ThrustDirections.fromTamLinearForces(&tam) catch unreachable;
-    control.moment_directions = comptime math.ThrustDirections.fromTamMoments(&tam) catch unreachable;
+    control.force_directions = comptime controller.ThrustDirections.fromTamLinearForces(&tam) catch unreachable;
+    control.moment_directions = comptime controller.ThrustDirections.fromTamMoments(&tam) catch unreachable;
 }

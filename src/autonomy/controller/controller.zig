@@ -1,3 +1,4 @@
+const std = @import("std");
 const context = @import("../../Context.zig");
 const math = @import("../../math.zig");
 const perception_mod = @import("../perception/perception.zig");
@@ -28,21 +29,48 @@ pub const VelocityPid = struct {
 
 pub const PidConstants = [ControlVariables]f32;
 
-pub const Ibvs_vector =  struct {
+pub const Ibvs_vector = struct {
     cx: f64,
     cy: f64,
-    height: f64, 
+    height: f64,
 };
 
-/// Body-frame translation toward a target, plus the orientation to hold.
+const IbvsCommandResult = struct {
+    translation: Vector3,
+    rotation: Vector3,
+    ok: context.AxisOk,
+};
+
+const SlamCommandResult = struct {
+    translation: Vector3,
+    rotation: Vector3,
+    target_velocity_body: Vector3,
+    estimated_velocity_body: Vector3,
+    position_ok: context.AxisOk,
+    attitude_ok: context.AxisOk,
+};
+
+/// Body-frame command after IBVS, SLAM, and direct inputs are composed.
 const BodyCommand = struct {
     translation: Vector3,
-    orientation: Vector4,
-    velocity:   Vector3,
-    angular_velocity: Vector3
+    rotation: Vector3,
+    target_velocity_body: Vector3,
+    estimated_velocity_body: Vector3,
+    position_ok: context.AxisOk,
+    attitude_ok: context.AxisOk,
+    ibvs_ok: context.AxisOk,
+    velocity_ok: context.AxisOk,
 };
 
+const CoverageResult = struct {
+    force: Vector3,
+    desired_tilt: Vector3,
+};
 
+const TiltResult = struct {
+    force: Vector3,
+    attitude_error: Vector3,
+};
 
 pub fn ControlContext(comptime thruster_count: usize) type {
     return struct {
@@ -73,8 +101,8 @@ pub fn ControlContext(comptime thruster_count: usize) type {
 
         /// Row i maps the body wrench {Fx, Fy, Fz, Mx, My, Mz} to thruster i. Unused rows stay zero.
         tam: [thruster_count]Vector6,
-        force_directions: math.ThrustDirections,
-        moment_directions: math.ThrustDirections,
+        force_directions: ThrustDirections,
+        moment_directions: ThrustDirections,
         ibvs_interaction: [ControlVariables][context.IBVSDOF]f64,
         goal_dist_threshold: f64,
         thrustor_saturate: f64,
@@ -84,10 +112,10 @@ pub fn ControlContext(comptime thruster_count: usize) type {
     };
 }
 
-
-
-
 const zero3: math.Vector3f = @splat(0);
+const linear_lanes = [3]i32{ 0, 1, 2 };
+const angular_lanes = [3]i32{ 3, 4, 5 };
+const vec_eps: f64 = 1e-6;
 
 pub fn control(
     control_ctx: anytype,
@@ -104,22 +132,30 @@ pub fn control(
 
 /// Updates the controller state and writes `control_ctx.thrusters`.
 pub fn controlUpdate(control_ctx: anytype, perception: *const perception_mod.PerceptionContext) []f64 {
+    const ibvs = IbvsCommand(control_ctx, perception);
+    const slam = SlamCommand(control_ctx, perception);
+    const command = ComposeCommand(control_ctx, perception, ibvs, slam);
+    const force = TranslationControl(control_ctx, perception, command);
+    const coverage = CoverMissingForce(control_ctx, force);
+    const tilted = ApplyTilt(control_ctx, perception, command, coverage);
+    const torque = AttitudeControl(control_ctx, perception, tilted.attitude_error);
+    return AllocateThrusters(control_ctx, tilted.force, torque);
+}
 
-    // VisualCommand
-    //VECTORIZATION OF THE DATA
-    const desired: math.Quaternionf = .{ //TODO this is not a quaternion but is a f32 simd vector we need to change the type
+fn IbvsCommand(control_ctx: anytype, perception: *const perception_mod.PerceptionContext) IbvsCommandResult {
+    const desired: math.Quaternionf = .{
         control_ctx.target_ibvs_camera_vector.cx,
         control_ctx.target_ibvs_camera_vector.cy,
         control_ctx.target_ibvs_camera_vector.height,
         0,
     };
-    const measured: math.Quaternionf = .{ //TODO same thing
+    const measured: math.Quaternionf = .{
         control_ctx.current_ibvs_state.cx,
         control_ctx.current_ibvs_state.cy,
         control_ctx.current_ibvs_state.height,
         0,
     };
-    const deadband: math.Quaternionf = .{ //TODO: Same Thing
+    const deadband: math.Quaternionf = .{
         control_ctx.ibvs_center_deadband,
         control_ctx.ibvs_center_deadband,
         -1,
@@ -127,181 +163,394 @@ pub fn controlUpdate(control_ctx: anytype, perception: *const perception_mod.Per
     };
     const err = desired - measured;
     const image_error = @select(f64, @abs(err) <= deadband, @as(math.Quaternionf, @splat(0)), err);
-    //
     const ibvs_err: [context.IBVSDOF]f64 = .{ image_error[0], image_error[1], image_error[2] };
-    var ibvs_rows: [math.interaction_output_len][]const f64 = undefined;
-    inline for (0..math.interaction_output_len) |i| {
-        ibvs_rows[i] = control_ctx.ibvs_interaction[i][0..context.IBVSDOF];
+    var mapped: [interaction_output_len]f64 = undefined;
+    inline for (0..interaction_output_len) |i| {
+        var sum: f64 = 0;
+        inline for (control_ctx.ibvs_interaction[i], ibvs_err) |gain, err_i| sum += gain * err_i;
+        mapped[i] = sum;
     }
-    const mapped = math.mapInteraction(&ibvs_rows, &ibvs_err) catch unreachable;
+    return .{
+        .translation = .{ mapped[0], mapped[1], mapped[2] },
+        .rotation = .{ mapped[3], mapped[4], mapped[5] },
+        .ok = @splat(perception.seen_objects_len > 0),
+    };
+}
 
-    //CONTINUE THE VISUAL COMMAND FUNCTION
-    // IBVS body command from the interaction map: X Y Z roll pitch yaw
-    const ibvs_translation: math.Vector3f = .{ mapped[0], mapped[1], mapped[2] };
-    const ibvs_rotation: math.Vector3f = .{ mapped[3], mapped[4], mapped[5] };
-    const ibvs_ok: context.AxisOk = @splat(perception.seen_objects_len > 0);
-
-    // SLAM tracking error, body frame
+fn SlamCommand(control_ctx: anytype, perception: *const perception_mod.PerceptionContext) SlamCommandResult {
     const world_to_body = math.quaternionConjugate(perception.estimated_attitude);
-    const slam_translation = math.quaternionRotate(world_to_body, control_ctx.target_position - perception.estimated_position);
-    const slam_rotation = math.quaternionToRotationVector(math.quaternionMul(world_to_body, control_ctx.target_orientation));
-    const target_velocity_body = math.quaternionRotate(world_to_body, control_ctx.target_velocity);
-    const estimated_velocity_body = math.quaternionRotate(world_to_body, perception.estimated_velocity);
-    const position_ok = perception.position_ok;
-    const attitude_ok = perception.attitude_ok;
+    return .{
+        .translation = math.quaternionRotate(world_to_body, control_ctx.target_position - perception.estimated_position),
+        .rotation = math.quaternionToRotationVector(math.quaternionMul(world_to_body, control_ctx.target_orientation)),
+        .target_velocity_body = math.quaternionRotate(world_to_body, control_ctx.target_velocity),
+        .estimated_velocity_body = math.quaternionRotate(world_to_body, perception.estimated_velocity),
+        .position_ok = perception.position_ok,
+        .attitude_ok = perception.attitude_ok,
+    };
+}
 
-    // Direct translation command
+fn ComposeCommand(
+    control_ctx: anytype,
+    perception: *const perception_mod.PerceptionContext,
+    ibvs: IbvsCommandResult,
+    slam: SlamCommandResult,
+) BodyCommand {
+    _ = perception;
     const direct_ok: context.AxisOk = @splat(control_ctx.direct_controlled_translation != null);
     const direct_translation = control_ctx.direct_controlled_translation orelse zero3;
+    return .{
+        .translation = @select(f64, direct_ok, direct_translation, @select(f64, slam.position_ok, slam.translation, @select(f64, ibvs.ok, ibvs.translation, zero3))),
+        .rotation = @select(f64, slam.attitude_ok, slam.rotation, @select(f64, ibvs.ok, ibvs.rotation, zero3)),
+        .target_velocity_body = slam.target_velocity_body,
+        .estimated_velocity_body = slam.estimated_velocity_body,
+        .position_ok = slam.position_ok,
+        .attitude_ok = slam.attitude_ok,
+        .ibvs_ok = ibvs.ok,
+        .velocity_ok = @select(bool, direct_ok, @as(context.AxisOk, @splat(false)), slam.position_ok),
+    };
+}
 
-    // Greedy per-axis composition, highest priority first: direct > SLAM > IBVS > 0
-    const translation = @select(f64, direct_ok, direct_translation,
-        @select(f64, position_ok, slam_translation,
-        @select(f64, ibvs_ok, ibvs_translation, zero3)));
-    const rotation = @select(f64, attitude_ok, slam_rotation,
-        @select(f64, ibvs_ok, ibvs_rotation, zero3));
-    // SLAM axes have a measured velocity; direct and IBVS axes do not.
-    const velocity_ok = @select(bool, direct_ok, @as(context.AxisOk, @splat(false)), position_ok);
-
+fn TranslationControl(
+    control_ctx: anytype,
+    perception: *const perception_mod.PerceptionContext,
+    command: BodyCommand,
+) Vector3 {
     const thrust_direction = control_ctx.force_directions;
-    const moments = control_ctx.moment_directions;
     const odom = control_ctx.odometry;
     const vel = control_ctx.velocity_pid;
-    // Zero on the first frame: no integral, no derivative.
     const dt = perception.delta_time;
     const dt_v: math.Vector3f = @splat(if (dt > 0) dt else 0);
-    const linear_lanes = [3]i32{ 0, 1, 2 };
-    const angular_lanes = [3]i32{ 3, 4, 5 };
+    const translation = command.translation;
 
-    // Translation. Axes with a measured velocity run the cascade: odometry.kp turns position error into a
-    // velocity setpoint around target_velocity, and velocity_pid turns the velocity error into force.
-    // Axes without one keep the position PID straight to force. Integrals only accumulate what the thrusters can produce.
     control_ctx.force_error = translation;
-    const translation_pid_result: math.Vector3f = blk: {
-        const position_kp = @shuffle(f64, odom.kp, undefined, linear_lanes);
-        const position_ki = @shuffle(f64, odom.ki, undefined, linear_lanes);
-        const position_kd = @shuffle(f64, odom.kd, undefined, linear_lanes);
-        const velocity_kp = @shuffle(f64, vel.kp, undefined, linear_lanes);
-        const velocity_ki = @shuffle(f64, vel.ki, undefined, linear_lanes);
-        const velocity_kd = @shuffle(f64, vel.kd, undefined, linear_lanes);
-        const max_velocity = @shuffle(f64, vel.max_velocity, undefined, linear_lanes);
+    const position_kp = @shuffle(f64, odom.kp, undefined, linear_lanes);
+    const position_ki = @shuffle(f64, odom.ki, undefined, linear_lanes);
+    const position_kd = @shuffle(f64, odom.kd, undefined, linear_lanes);
+    const velocity_kp = @shuffle(f64, vel.kp, undefined, linear_lanes);
+    const velocity_ki = @shuffle(f64, vel.ki, undefined, linear_lanes);
+    const velocity_kd = @shuffle(f64, vel.kd, undefined, linear_lanes);
+    const max_velocity = @shuffle(f64, vel.max_velocity, undefined, linear_lanes);
 
-        // Cascade
-        const velocity_setpoint = @max(@min(target_velocity_body + position_kp * translation, max_velocity), -max_velocity);
-        const velocity_error = @select(f64, velocity_ok, velocity_setpoint - estimated_velocity_body, zero3);
-        const velocity_prev = @shuffle(f64, control_ctx.velocity_prev_err, undefined, linear_lanes);
-        const velocity_sum = @select(f64, velocity_ok,
-            @shuffle(f64, control_ctx.velocity_sum_err, undefined, linear_lanes) + thrust_direction.alongThrust(velocity_error) * dt_v,
-            zero3);
-        const velocity_rate: math.Vector3f = if (dt > 0) (velocity_error - velocity_prev) / dt_v else zero3;
-        const cascade_force = velocity_kp * velocity_error + velocity_ki * velocity_sum + velocity_kd * velocity_rate;
+    const velocity_setpoint = @max(@min(command.target_velocity_body + position_kp * translation, max_velocity), -max_velocity);
+    const velocity_error = @select(f64, command.velocity_ok, velocity_setpoint - command.estimated_velocity_body, zero3);
+    const velocity_prev = @shuffle(f64, control_ctx.velocity_prev_err, undefined, linear_lanes);
+    const velocity_sum = @select(f64, command.velocity_ok, @shuffle(f64, control_ctx.velocity_sum_err, undefined, linear_lanes) + thrust_direction.alongThrust(velocity_error) * dt_v, zero3);
+    const velocity_rate: math.Vector3f = if (dt > 0) (velocity_error - velocity_prev) / dt_v else zero3;
+    const cascade_force = velocity_kp * velocity_error + velocity_ki * velocity_sum + velocity_kd * velocity_rate;
 
-        // Position PID for axes without velocity
-        const position_prev = @shuffle(f64, control_ctx.pose_prev_err, undefined, linear_lanes);
-        const position_sum = @select(f64, velocity_ok,
-            zero3,
-            @shuffle(f64, control_ctx.pose_sum_err, undefined, linear_lanes) + thrust_direction.alongThrust(translation) * dt_v);
-        const position_rate: math.Vector3f = if (dt > 0) (translation - position_prev) / dt_v else zero3;
-        const position_force = position_kp * translation + position_ki * position_sum + position_kd * position_rate;
+    const position_prev = @shuffle(f64, control_ctx.pose_prev_err, undefined, linear_lanes);
+    const position_sum = @select(f64, command.velocity_ok, zero3, @shuffle(f64, control_ctx.pose_sum_err, undefined, linear_lanes) + thrust_direction.alongThrust(translation) * dt_v);
+    const position_rate: math.Vector3f = if (dt > 0) (translation - position_prev) / dt_v else zero3;
+    const position_force = position_kp * translation + position_ki * position_sum + position_kd * position_rate;
 
-        var pose_sum_err: [context.DOF6]f64 = control_ctx.pose_sum_err;
-        var pose_prev_err: [context.DOF6]f64 = control_ctx.pose_prev_err;
-        var velocity_sum_err: [context.DOF6]f64 = control_ctx.velocity_sum_err;
-        var velocity_prev_err: [context.DOF6]f64 = control_ctx.velocity_prev_err;
-        pose_sum_err[0..3].* = position_sum;
-        pose_prev_err[0..3].* = translation;
-        velocity_sum_err[0..3].* = velocity_sum;
-        velocity_prev_err[0..3].* = velocity_error;
-        control_ctx.pose_sum_err = pose_sum_err;
-        control_ctx.pose_prev_err = pose_prev_err;
-        control_ctx.velocity_sum_err = velocity_sum_err;
-        control_ctx.velocity_prev_err = velocity_prev_err;
+    var pose_sum_err: [context.DOF6]f64 = control_ctx.pose_sum_err;
+    var pose_prev_err: [context.DOF6]f64 = control_ctx.pose_prev_err;
+    var velocity_sum_err: [context.DOF6]f64 = control_ctx.velocity_sum_err;
+    var velocity_prev_err: [context.DOF6]f64 = control_ctx.velocity_prev_err;
+    pose_sum_err[0..3].* = position_sum;
+    pose_prev_err[0..3].* = translation;
+    velocity_sum_err[0..3].* = velocity_sum;
+    velocity_prev_err[0..3].* = velocity_error;
+    control_ctx.pose_sum_err = pose_sum_err;
+    control_ctx.pose_prev_err = pose_prev_err;
+    control_ctx.velocity_sum_err = velocity_sum_err;
+    control_ctx.velocity_prev_err = velocity_prev_err;
 
-        break :blk @select(f64, velocity_ok, cascade_force, position_force);
-    };
+    return @select(f64, command.velocity_ok, cascade_force, position_force);
+}
 
-    // coverForce reshapes the PID force and asks for a tilt when a component has no thruster.
-    const coverage = math.coverForce(
-        thrust_direction,
-        moments,
-        translation_pid_result,
+fn CoverMissingForce(control_ctx: anytype, force: Vector3) CoverageResult {
+    const coverage = coverForce(
+        control_ctx.force_directions,
+        control_ctx.moment_directions,
+        force,
         control_ctx.rotation_limit,
         control_ctx.camera_forward,
     );
-    const desired_tilt: math.Vector3f = if (coverage.tilt) |tilt|
-        tilt.axis * @as(math.Vector3f, @splat(tilt.angle))
-    else
-        zero3;
+    return .{
+        .force = coverage.force,
+        .desired_tilt = if (coverage.tilt) |tilt|
+            tilt.axis * @as(math.Vector3f, @splat(tilt.angle))
+        else
+            zero3,
+    };
+}
 
-    // Slew tilt_correction at 0.8 rad/s so the attitude loop does not see a step. No dt means hold.
+fn ApplyTilt(
+    control_ctx: anytype,
+    perception: *const perception_mod.PerceptionContext,
+    command: BodyCommand,
+    coverage: CoverageResult,
+) TiltResult {
+    const dt = perception.delta_time;
     if (dt > 0) {
         const tilt_step = 0.8 * dt;
-        const tilt_delta = desired_tilt - control_ctx.tilt_correction;
+        const tilt_delta = coverage.desired_tilt - control_ctx.tilt_correction;
         const tilt_delta_len = math.length3f(tilt_delta);
         control_ctx.tilt_correction = if (tilt_delta_len <= tilt_step or tilt_delta_len <= 1e-6)
-            desired_tilt
+            coverage.desired_tilt
         else
             control_ctx.tilt_correction + tilt_delta * @as(math.Vector3f, @splat(tilt_step / tilt_delta_len));
     }
 
-    // Compose the slewed tilt onto the attitude error: q_err' = q_err * q_tilt, both body frame.
-    const rotation_ok = @select(bool, attitude_ok, attitude_ok, ibvs_ok);
-    var attitude_error = rotation;
+    const rotation_ok = @select(bool, command.attitude_ok, command.attitude_ok, command.ibvs_ok);
+    var attitude_error = command.rotation;
     const tilt_len = math.length3f(control_ctx.tilt_correction);
     if (tilt_len > 1e-4) {
         const tilt_q = math.forwardRotation(control_ctx.tilt_correction, tilt_len) catch math.identity;
-        const rotation_len = math.length3f(rotation);
+        const rotation_len = math.length3f(command.rotation);
         const error_q = if (rotation_len > 1e-9)
-            math.forwardRotation(rotation, rotation_len) catch math.identity
+            math.forwardRotation(command.rotation, rotation_len) catch math.identity
         else
             math.identity;
         attitude_error = math.quaternionToRotationVector(math.quaternionMul(error_q, tilt_q));
     }
     attitude_error = @select(f64, rotation_ok, attitude_error, zero3);
 
-    // Drop Fx and Fy when the attitude error is past the rotation gate. Keep Fz.
-    var force = thrust_direction.alongThrust(coverage.force);
-    if (math.length3f(attitude_error) > odom.rotation_gate) {
+    var force = control_ctx.force_directions.alongThrust(coverage.force);
+    if (math.length3f(attitude_error) > control_ctx.odometry.rotation_gate) {
         force[0] = 0;
         force[1] = 0;
-    }//TODO : WE WILL NEED TO DELETE THIS WHEN WE IMPLEMENT THE PATH FOLLOWING TRAJECTORY based on BodyCommands
+    }
+    return .{ .force = force, .attitude_error = attitude_error };
+}
 
-    // Attitude cascade. odometry.kp turns attitude error into an angular-rate setpoint around
-    // target_angular_velocity; velocity_pid turns the rate error into torque. The gyro always
-    // measures rate, so the inner loop runs on every axis and still damps axes without attitude.
-    const rotation_command: math.Vector3f = blk: {
-        const attitude_kp = @shuffle(f64, odom.kp, undefined, angular_lanes);
-        const rate_kp = @shuffle(f64, vel.kp, undefined, angular_lanes);
-        const rate_ki = @shuffle(f64, vel.ki, undefined, angular_lanes);
-        const rate_kd = @shuffle(f64, vel.kd, undefined, angular_lanes);
-        const max_rate = @shuffle(f64, vel.max_velocity, undefined, angular_lanes);
+fn AttitudeControl(
+    control_ctx: anytype,
+    perception: *const perception_mod.PerceptionContext,
+    attitude_error: Vector3,
+) Vector3 {
+    const moments = control_ctx.moment_directions;
+    const odom = control_ctx.odometry;
+    const vel = control_ctx.velocity_pid;
+    const dt = perception.delta_time;
+    const dt_v: math.Vector3f = @splat(if (dt > 0) dt else 0);
 
-        const rate_setpoint = @max(@min(control_ctx.target_angular_velocity + attitude_kp * attitude_error, max_rate), -max_rate);
-        const rate_error = rate_setpoint - perception.estimated_angular_velocity;
-        const rate_prev = @shuffle(f64, control_ctx.velocity_prev_err, undefined, angular_lanes);
-        const rate_sum = @shuffle(f64, control_ctx.velocity_sum_err, undefined, angular_lanes) + moments.alongThrust(rate_error) * dt_v;
-        const rate_rate: math.Vector3f = if (dt > 0) (rate_error - rate_prev) / dt_v else zero3;
+    const attitude_kp = @shuffle(f64, odom.kp, undefined, angular_lanes);
+    const rate_kp = @shuffle(f64, vel.kp, undefined, angular_lanes);
+    const rate_ki = @shuffle(f64, vel.ki, undefined, angular_lanes);
+    const rate_kd = @shuffle(f64, vel.kd, undefined, angular_lanes);
+    const max_rate = @shuffle(f64, vel.max_velocity, undefined, angular_lanes);
 
-        var pose_sum_err: [context.DOF6]f64 = control_ctx.pose_sum_err;
-        var pose_prev_err: [context.DOF6]f64 = control_ctx.pose_prev_err;
-        var velocity_sum_err: [context.DOF6]f64 = control_ctx.velocity_sum_err;
-        var velocity_prev_err: [context.DOF6]f64 = control_ctx.velocity_prev_err;
-        pose_sum_err[3..6].* = zero3;
-        pose_prev_err[3..6].* = attitude_error;
-        velocity_sum_err[3..6].* = rate_sum;
-        velocity_prev_err[3..6].* = rate_error;
-        control_ctx.pose_sum_err = pose_sum_err;
-        control_ctx.pose_prev_err = pose_prev_err;
-        control_ctx.velocity_sum_err = velocity_sum_err;
-        control_ctx.velocity_prev_err = velocity_prev_err;
+    const rate_setpoint = @max(@min(control_ctx.target_angular_velocity + attitude_kp * attitude_error, max_rate), -max_rate);
+    const rate_error = rate_setpoint - perception.estimated_angular_velocity;
+    const rate_prev = @shuffle(f64, control_ctx.velocity_prev_err, undefined, angular_lanes);
+    const rate_sum = @shuffle(f64, control_ctx.velocity_sum_err, undefined, angular_lanes) + moments.alongThrust(rate_error) * dt_v;
+    const rate_rate: math.Vector3f = if (dt > 0) (rate_error - rate_prev) / dt_v else zero3;
 
-        break :blk rate_kp * rate_error + rate_ki * rate_sum + rate_kd * rate_rate;
-    };
+    var pose_sum_err: [context.DOF6]f64 = control_ctx.pose_sum_err;
+    var pose_prev_err: [context.DOF6]f64 = control_ctx.pose_prev_err;
+    var velocity_sum_err: [context.DOF6]f64 = control_ctx.velocity_sum_err;
+    var velocity_prev_err: [context.DOF6]f64 = control_ctx.velocity_prev_err;
+    pose_sum_err[3..6].* = zero3;
+    pose_prev_err[3..6].* = attitude_error;
+    velocity_sum_err[3..6].* = rate_sum;
+    velocity_prev_err[3..6].* = rate_error;
+    control_ctx.pose_sum_err = pose_sum_err;
+    control_ctx.pose_prev_err = pose_prev_err;
+    control_ctx.velocity_sum_err = velocity_sum_err;
+    control_ctx.velocity_prev_err = velocity_prev_err;
 
-    // Body wrench to thrusters: each TAM row dots with the wrench, then saturates and scales.
+    return rate_kp * rate_error + rate_ki * rate_sum + rate_kd * rate_rate;
+}
+
+fn AllocateThrusters(control_ctx: anytype, force: Vector3, torque: Vector3) []f64 {
     const wrench: math.Vector6f = .{
-        force[0],            force[1],            force[2],
-        rotation_command[0], rotation_command[1], rotation_command[2],
+        force[0],  force[1],  force[2],
+        torque[0], torque[1], torque[2],
     };
-    return math.tamToThrusters(&control_ctx.tam, wrench, control_ctx.thrustor_saturate, 5.0, &control_ctx.thrusters);
+    return tamToThrusters(&control_ctx.tam, wrench, control_ctx.thrustor_saturate, 5.0, &control_ctx.thrusters);
+}
+
+/// Body X, Y, Z, roll, pitch, yaw.
+pub const interaction_output_len = 6;
+
+pub fn tamMul(tam: []const Vector6, v: Vector6, out: []f64) []f64 {
+    const result = out[0..tam.len];
+
+    for (tam, result) |row, *r| {
+        r.* = @reduce(.Add, row * v);
+    }
+
+    return result;
+}
+
+/// Linear map from 6-DOF command to per-thruster values: t_i = dot(tam[i], input).
+/// Clamps to ±`thrustor_saturate`, then divides by `output_scale`.
+/// `out` must be at least `tam.len` elements; returns `out[0..tam.len]`.
+/// Mixed thruster commands; narrow to f32 only at the hardware / telemetry boundary.
+pub fn tamToThrusters(
+    tam: []const Vector6,
+    input: Vector6,
+    thrustor_saturate: f64,
+    output_scale: f64,
+    out: []f64,
+) []f64 {
+    std.debug.assert(out.len >= tam.len);
+    std.debug.assert(output_scale > 0);
+    const thruster_values = tamMul(tam, input, out);
+    for (thruster_values) |*value| {
+        value.* = std.math.clamp(value.*, -thrustor_saturate, thrustor_saturate);
+        value.* /= output_scale;
+    }
+    return thruster_values;
+}
+
+/// Body directions this vehicle can thrust along. Position commands off these
+/// directions are dropped, so an omitted axis (Proteus body X) never moves.
+/// Stored as an orthonormal basis of the directions you pass in.
+pub const ThrustDirections = struct {
+    basis: [3]Vector3 = .{ .{ 0, 0, 0 }, .{ 0, 0, 0 }, .{ 0, 0, 0 } },
+    rank: usize = 0,
+
+    /// `directions` are body-frame thrust axes, such as sway `.{0,1,0}` and heave `.{0,0,1}`.
+    /// Zero directions are ignored. A direction already covered by an earlier one is ignored
+    /// when the leftover fraction of its length is below `distinct_direction_tolerance`.
+    /// Use 1e-5 for ordinary f32 axis directions.
+    pub fn fromBodyDirections(directions: []const Vector3, distinct_direction_tolerance: f64) math.Error!ThrustDirections {
+        if (!std.math.isFinite(distinct_direction_tolerance) or distinct_direction_tolerance <= 0 or distinct_direction_tolerance >= 1)
+            return error.InvalidTolerance;
+        var thrust: ThrustDirections = .{};
+        for (directions) |direction| {
+            const n = math.length3f(direction);
+            if (!std.math.isFinite(n)) return error.InvalidVector;
+            if (n <= vec_eps) continue;
+            var v = direction * @as(Vector3, @splat(1 / n));
+            for (0..2) |_| {
+                for (thrust.basis[0..thrust.rank]) |b| v -= b * @as(Vector3, @splat(math.dot3f(b, v)));
+            }
+            const r = math.length3f(v);
+            if (r > distinct_direction_tolerance and thrust.rank < 3) {
+                thrust.basis[thrust.rank] = v * @as(Vector3, @splat(1 / r));
+                thrust.rank += 1;
+            }
+        }
+        return thrust;
+    }
+    /// Part of a body-frame vector the thrusters can produce. The rest becomes zero.
+    pub fn alongThrust(self: ThrustDirections, body: Vector3) Vector3 {
+        var result: Vector3 = .{ 0, 0, 0 };
+        for (self.basis[0..self.rank]) |b| result += b * @as(Vector3, @splat(math.dot3f(b, body)));
+        return result;
+    }
+
+    /// Body axes the TAM actually mixes into thruster force. Each row is one thruster,
+    /// columns are Fx, Fy, Fz, Mx, My, Mz. A force column whose energy is below 1e-3 of
+    /// the strongest force column is unused, so a zero surge column never commands body X.
+    pub fn fromTamLinearForces(rows: []const Vector6) math.Error!ThrustDirections {
+        return fromColumns(rows, 0);
+    }
+
+    /// Body axes the TAM can torque about. Columns Mx, My, Mz, same energy test as `fromTamLinearForces`.
+    pub fn fromTamMoments(rows: []const Vector6) math.Error!ThrustDirections {
+        return fromColumns(rows, 3);
+    }
+
+    fn fromColumns(rows: []const Vector6, comptime first_column: usize) math.Error!ThrustDirections {
+        const relative_tolerance: f64 = 1e-3;
+        var energy: [3]f64 = .{ 0, 0, 0 };
+        for (rows) |row| {
+            inline for (0..3) |axis| {
+                const gain = row[first_column + axis];
+                if (!std.math.isFinite(gain)) return error.InvalidVector;
+                energy[axis] += gain * gain;
+            }
+        }
+        var strongest: f64 = 0;
+        for (energy) |e| strongest = @max(strongest, e);
+        const axis_directions = [3]Vector3{
+            .{ 1, 0, 0 },
+            .{ 0, 1, 0 },
+            .{ 0, 0, 1 },
+        };
+        var directions: [3]Vector3 = undefined;
+        var count: usize = 0;
+        if (strongest > 0) {
+            const cutoff = relative_tolerance * relative_tolerance * strongest;
+            for (energy, 0..) |e, axis| {
+                if (e > cutoff) {
+                    directions[count] = axis_directions[axis];
+                    count += 1;
+                }
+            }
+        }
+        return fromBodyDirections(directions[0..count], 1e-5);
+    }
+};
+
+pub const Tilt = struct { axis: Vector3, angle: f64 };
+
+pub const ForceCoverage = struct {
+    force: Vector3,
+    tilt: ?Tilt = null,
+};
+
+/// Swing one available thruster onto the part of `force` the map cannot produce.
+/// `sideways = F_thruster * tan(angle)`, and `angle` stays inside `rotation_limit`.
+/// A request past that is cut. A thruster force near zero cannot buy sideways force,
+/// so that part is dropped and no tilt is commanded.
+/// Among thrusters that can hold the tilt, the one that keeps the most sideways force wins.
+pub fn coverForce(
+    force_dirs: ThrustDirections,
+    moment_dirs: ThrustDirections,
+    force: Vector3,
+    rotation_limit: Vector3,
+    camera_forward: Vector3,
+) ForceCoverage {
+    const available = force_dirs.alongThrust(force);
+    const missing = force - available;
+    const missing_len = math.length3f(missing);
+    if (missing_len <= vec_eps) return .{ .force = force };
+
+    const Candidate = struct {
+        axis: Vector3,
+        angle: f64,
+        force: Vector3,
+        delivered: f64,
+        alignment: f64,
+    };
+    var best: ?Candidate = null;
+    const half_pi = std.math.pi / 2.0;
+    const missing_hat = missing / @as(Vector3, @splat(missing_len));
+    for (force_dirs.basis[0..force_dirs.rank]) |thrust| {
+        const axis_raw = math.cross3f(thrust, missing);
+        const axis_len = math.length3f(axis_raw);
+        if (axis_len <= vec_eps) continue;
+        const axis = axis_raw / @as(Vector3, @splat(axis_len));
+        const held = moment_dirs.alongThrust(axis);
+        if (math.length3f(axis - held) > 0.25) continue;
+        var room: f64 = std.math.inf(f64);
+        inline for (0..3) |i| {
+            const component = @abs(axis[i]);
+            if (component > 1e-4) room = @min(room, @abs(rotation_limit[i]) / component);
+        }
+        const theta_max = @min(room, half_pi - 0.05);
+        if (!(theta_max > 1e-4)) continue;
+        const along = math.dot3f(force, thrust);
+        if (@abs(along) <= 1e-4) continue;
+        const capacity = @abs(along) * @tan(theta_max);
+        if (!std.math.isFinite(capacity) or capacity <= 1e-4) continue;
+        const clamped = @min(missing_len, capacity);
+        if (clamped <= 1e-4) continue;
+        var angle = std.math.atan2(clamped, along);
+        if (angle > half_pi) angle -= std.math.pi;
+        if (angle < -half_pi) angle += std.math.pi;
+        angle = std.math.clamp(angle, -theta_max, theta_max);
+        if (@abs(angle) <= 1e-4) continue;
+        const reshaped = available + missing_hat * @as(Vector3, @splat(clamped));
+        const alignment = @abs(math.dot3f(axis, camera_forward));
+        const take = if (best) |chosen|
+            clamped > chosen.delivered + 1e-3 or (@abs(clamped - chosen.delivered) <= 1e-3 and alignment > chosen.alignment)
+        else
+            true;
+        if (take) best = .{
+            .axis = axis,
+            .angle = angle,
+            .force = reshaped,
+            .delivered = clamped,
+            .alignment = alignment,
+        };
+    }
+    const chosen = best orelse return .{ .force = available };
+    return .{ .force = chosen.force, .tilt = .{ .axis = chosen.axis, .angle = chosen.angle } };
 }
