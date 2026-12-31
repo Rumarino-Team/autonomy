@@ -8,6 +8,7 @@
 const std = @import("std");
 const sim_context = @import("Context.zig");
 const runtime = @import("runtime.zig");
+const sim_world = @import("SimulationWorld.zig");
 
 const Configuration = sim_context.Configuration;
 const simulator_enabled = @import("build_options").simulator;
@@ -41,26 +42,35 @@ const Timer = struct {
     }
 };
 
-/// Wall-clock pacing in `SimulationWorldTick`. Default is off (run physics as fast as the CPU allows).
-fn applySimulationPacing(state: *runtime.State, init: std.process.Init) void {
-    var realtime = Configuration.sim_realtime;
-    var args = std.process.Args.Iterator.init(init.minimal.args);
-    _ = args.skip();
-    while (args.next()) |arg| {
-        if (std.mem.eql(u8, arg, "--realtime")) realtime = true;
-        if (std.mem.eql(u8, arg, "--no-realtime") or std.mem.eql(u8, arg, "--fast")) realtime = false;
-    }
-    state.simulator.realtime = realtime;
-    std.log.info("simulation pacing: {s}", .{
-        if (realtime) "realtime" else "max speed",
-    });
-}
 
 pub fn main(init: std.process.Init) !void {
-    try run(init);
+      var compiled: sim_world.SimulationWorldCompiled = undefined;
+    try sim_world.SimulationWorldCompile(&compiled, init.gpa);
+    defer sim_world.SimulationWorldCompiledDeinit(&compiled);
+
+    // Raylib/GLFW window creation is not thread-safe, so the GUI path stays single-mission.
+    if (comptime Configuration.parallel_missions_fuzz and !Configuration.visualizer) {
+        return parallel_fuzzing(init, &compiled);
+    }
+
+    const allocator = init.arena.allocator();
+    const state = try allocator.create(runtime.State);
+    state.* = .{};
+    try runtime.init(state, &compiled, allocator, init.io);
+    defer runtime.deinit(state);
+
+
+    std.log.info("simulator robosub: hydrus in robosub_course", .{});
+
+    runtime.run(state, init.io) catch |err| switch (err) {
+        error.VisualizerClosed => {
+            std.log.info("visualizer closed", .{});
+        },
+        else => return err,
+    };
 }
 
-pub fn parallel_fuzzing(init: std.process.Init) !void {
+pub fn parallel_fuzzing(init: std.process.Init, compiled: *const sim_world.SimulationWorldCompiled) !void {
     const worker_count = 8;
     const budget_ns = 10 * std.time.ns_per_s;
 
@@ -75,16 +85,18 @@ pub fn parallel_fuzzing(init: std.process.Init) !void {
     for (0..worker_count) |id| {
         try group.concurrent(io, fuzzWorker, .{
             io,
+            compiled,
             id,
             @as(i96, budget_ns),
         });
     }
-    fuzzWorker(io, worker_count, budget_ns);
+    fuzzWorker(io, compiled, worker_count, budget_ns);
     try group.await(io);
 }
 
 fn fuzzWorker(
     io: Io,
+    compiled: *const sim_world.SimulationWorldCompiled,
     id: usize,
     budget_ns: i96,
 ) void {
@@ -99,7 +111,7 @@ fn fuzzWorker(
     defer runtime.deinit(state);
 
     state.* = .{};
-    runtime.init(state, allocator, io) catch |err| {
+    runtime.init(state, compiled, allocator, io) catch |err| {
         std.log.err("Mission {d}: {s}", .{ id, @errorName(err) });
         return;
     };
@@ -120,32 +132,4 @@ fn fuzzWorker(
         error.MissionExpired => {},
         else => std.log.err("Mission {d}: {s}", .{ id, @errorName(err) }),
     };
-}
-
-fn run(init: std.process.Init) !void {
-    // Raylib/GLFW window creation is not thread-safe, so the GUI path stays single-mission.
-    if (comptime Configuration.parallel_missions_fuzz and !Configuration.visualizer) {
-        return parallel_fuzzing(init);
-    }
-
-    const allocator = init.arena.allocator();
-    const state = try allocator.create(runtime.State);
-    state.* = .{};
-    try runtime.init(state, allocator, init.io);
-    defer runtime.deinit(state);
-    applySimulationPacing(state, init);
-
-    std.log.info("simulator robosub: hydrus in robosub_course", .{});
-
-    runtime.run(state, init.io) catch |err| switch (err) {
-        error.VisualizerClosed => {
-            std.log.info("visualizer closed", .{});
-        },
-        else => return err,
-    };
-}
-
-test {
-    std.testing.refAllDecls(@import("../autonomy/mission/missionv1.zig"));
-    _ = @import("../autonomy/perception/vio.zig");
 }

@@ -1,8 +1,7 @@
 //! Simulated sensor context. Shared sample layouts live in `src/sensors.zig`.
 const context = @import("../Context.zig");
 const shared = @import("../sensors.zig");
-const abi = @import("Abi.zig");
-const runtime = abi.runtime;
+const io = @import("io.zig");
 
 pub const ImuSample = shared.ImuSample;
 pub const ImuBuffer = shared.ImuBuffer;
@@ -18,12 +17,12 @@ pub const SensorSimulatedData = struct {
     gyro: context.Vector3 = @splat(0),
     imu_quat: context.Vector4 = .{ 0, 0, 0, 1 },
     linear_velocity: context.Vector3 = @splat(0),
-    pressure_depth: f64 = 0,
+    pressure_depth: f32 = 0,
     pressure_depth_ok: bool = false,
     ground_truth: GroundTruth = .{},
     /// Last generated robot-sensor readings. Camera object slices point into `detections`.
-    samples: []runtime.SensorSample = &.{},
-    detections: []runtime.Detection = &.{},
+    samples: []io.SensorSample = &.{},
+    detections: []io.Detection = &.{},
 };
 
 pub const SimulatedSensorContext = struct {

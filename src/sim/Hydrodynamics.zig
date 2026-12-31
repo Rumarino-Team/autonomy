@@ -3,26 +3,35 @@ const std = @import("std");
 const math = @import("../math.zig");
 const abi = @import("Abi.zig");
 const Vec = math.Vector3f;
-const width = std.simd.suggestVectorLength(f64) orelse 1;
-const Lane = @Vector(width, f64);
+const width = std.simd.suggestVectorLength(f32) orelse 1;
+const Lane = @Vector(width, f32);
 const Triple = [3]Lane;
 const zeros: Lane = @splat(0);
-const Coordinates = [3][width]f64;
-const Block = struct {
+const Coordinates = [3][width]f32;
+pub const simd_width = width;
+pub const Block = struct {
     center: Coordinates = @splat(@splat(0)),
     area_normal: Coordinates = @splat(@splat(0)),
 };
 
+pub fn blockCount(triangle_count: usize) usize {
+    return (triangle_count + simd_width - 1) / simd_width;
+}
+
 pub const Hull = struct {
     blocks: []const Block = &.{},
-    radius: f64 = 0,
+    radius: f32 = 0,
 
     pub fn init(allocator: std.mem.Allocator, vertices: []const abi.compile.Vec3f) !Hull {
         if (vertices.len % 3 != 0) return error.InvalidHull;
-        const count = vertices.len / 3;
-        const blocks = try allocator.alloc(Block, (count + width - 1) / width);
+        const blocks = try allocator.alloc(Block, blockCount(vertices.len / 3));
+        return initBlocks(blocks, vertices);
+    }
+
+    pub fn initBlocks(blocks: []Block, vertices: []const abi.compile.Vec3f) Hull {
         @memset(blocks, .{});
-        var max_sq: f64 = 0;
+        const count = vertices.len / 3;
+        var max_sq: f32 = 0;
         for (0..count) |i| {
             const a = expand(vertices[i * 3]);
             const b = expand(vertices[i * 3 + 1]);
@@ -49,7 +58,7 @@ pub const Hull = struct {
         const z = pose.pos[2];
         // The serialized quaternion may differ slightly from unit length.
         const q2 = @reduce(.Add, pose.quat * pose.quat);
-        const bound = self.radius * (@max(1, 2 * q2 - 1) + 1e-12);
+        const bound = self.radius * (@max(1, 2 * q2 - 1) + 1e-6);
         if (@abs(z) > bound) return .{ .lo = z - bound, .hi = z + bound };
         var extent: Extent = .{};
         for (vertices) |vertex| {
@@ -65,9 +74,9 @@ pub const Hull = struct {
         // A cross product transforms with the cofactor matrix. Using the
         // rotation directly assumes an exactly unit quaternion after f32 storage.
         const cof = [3]Vec{ math.cross3f(r[1], r[2]), math.cross3f(r[2], r[0]), math.cross3f(r[0], r[1]) };
-        const omega = broadcast(expand(body.angular_vel));
-        const linear = broadcast(expand(body.linear_vel));
-        const com = broadcast(expand(body.com));
+        const omega = broadcast(body.angular_vel);
+        const linear = broadcast(body.linear_vel);
+        const com = broadcast(body.com);
         var pressure: Accumulator = .{};
         var skin: Accumulator = .{};
         for (self.blocks) |*block| {
@@ -77,16 +86,16 @@ pub const Hull = struct {
             var valid = twice >= @as(Lane, @splat(1e-6));
             if (surface) valid = @select(bool, center[2] > zeros, valid, @as(@Vector(width, bool), @splat(false)));
             // Zero-area padding and dry or degenerate triangles contribute nothing.
-            const area = @select(f64, valid, twice * @as(Lane, @splat(0.5)), zeros);
+            const area = @select(f32, valid, twice * @as(Lane, @splat(0.5)), zeros);
             const one: Lane = @splat(1);
-            const normal = mul(area_normal, one / @select(f64, valid, twice, one));
+            const normal = mul(area_normal, one / @select(f32, valid, twice, one));
             const arm = sub(center, com);
             const relative = sub(broadcast(current), add(linear, cross(omega, arm)));
             const vn = dot(relative, normal);
-            const scale = @select(f64, vn < @as(Lane, @splat(-1e-12)), -vn, zeros);
+            const scale = @select(f32, vn < @as(Lane, @splat(-1e-6)), -vn, zeros);
             pressure.addForce(arm, mul(relative, @sqrt(dot(relative, relative)) * scale * area));
             const tangent = sub(relative, mul(normal, vn));
-            skin.addForce(arm, mul(tangent, @select(f64, dot(tangent, tangent) > @as(Lane, @splat(1e-9)), area, zeros)));
+            skin.addForce(arm, mul(tangent, @select(f32, dot(tangent, tangent) > @as(Lane, @splat(1e-6)), area, zeros)));
         }
         return .{
             .pressure_linear = sum(pressure.force),
@@ -97,7 +106,7 @@ pub const Hull = struct {
     }
 };
 
-pub const Extent = struct { lo: f64 = std.math.inf(f64), hi: f64 = -std.math.inf(f64) };
+pub const Extent = struct { lo: f32 = std.math.inf(f32), hi: f32 = -std.math.inf(f32) };
 pub const Drag = struct { pressure_linear: Vec, pressure_angular: Vec, skin_linear: Vec, skin_angular: Vec };
 const Accumulator = struct {
     force: Triple = @splat(zeros),
@@ -155,16 +164,16 @@ fn referenceDrag(vertices: []const abi.compile.Vec3f, pose: math.Pose, body: abi
         const twice = math.length3f(n);
         if (twice < 1e-6 or center[2] <= 0) continue;
         const normal = n * @as(Vec, @splat(1 / twice));
-        const arm = center - expand(body.com);
-        const v = current - (expand(body.linear_vel) + math.cross3f(expand(body.angular_vel), arm));
+        const arm = center - body.com;
+        const v = current - (body.linear_vel + math.cross3f(body.angular_vel, arm));
         const vn = math.dot3f(v, normal);
-        if (vn < -1e-12) {
+        if (vn < -1e-6) {
             const f = v * @as(Vec, @splat(math.length3f(v) * -vn * 0.5 * twice));
             result.pressure_linear += f;
             result.pressure_angular += math.cross3f(arm, f);
         }
         const tangent = v - normal * @as(Vec, @splat(vn));
-        if (math.dot3f(tangent, tangent) > 1e-9) {
+        if (math.dot3f(tangent, tangent) > 1e-6) {
             const f = tangent * @as(Vec, @splat(0.5 * twice));
             result.skin_linear += f;
             result.skin_angular += math.cross3f(arm, f);
@@ -186,7 +195,7 @@ test "hull drag matches scalar triangles at the surface and underwater, with pad
     try std.testing.expectError(error.InvalidHull, Hull.init(std.testing.allocator, vertices[0..2]));
     const body = abi.runtime.BodyState{ .id = 1, .pose_pos = @splat(0), .pose_quat = .{ 0, 0, 0, 1 }, .com = .{ 0.1, 0.2, 0.3 }, .linear_vel = .{ 0.3, 0.8, 2.1 }, .angular_vel = .{ 0.02, -0.4, 0.2 } };
     const current: Vec = .{ 0.05, 0.12, -0.3 };
-    for ([_]f64{ -3, 0, 0.5, 3 }) |z| {
+    for ([_]f32{ -3, 0, 0.5, 3 }) |z| {
         const pose = math.Pose{ .pos = .{ 0, 0, z }, .quat = .{ 0, 0.70710677, 0, 0.70710677 } };
         const extent = hull.immersion(pose, &vertices);
         if (z == 0) {
@@ -198,7 +207,7 @@ test "hull drag matches scalar triangles at the surface and underwater, with pad
         const actual = hull.drag(pose, body, current, extent.lo <= 0);
         const expected = referenceDrag(&vertices, pose, body, current);
         inline for (@typeInfo(Drag).@"struct".field_names) |name| {
-            inline for (0..3) |axis| try std.testing.expectApproxEqAbs(@field(expected, name)[axis], @field(actual, name)[axis], 1e-12);
+            inline for (0..3) |axis| try std.testing.expectApproxEqAbs(@field(expected, name)[axis], @field(actual, name)[axis], 1e-5);
         }
     }
 }

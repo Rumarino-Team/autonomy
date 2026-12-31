@@ -160,10 +160,11 @@ pub fn propagateImu(vio: *VioState, imu: sensors.ImuSample, dt: f64) void {
     if (!(dt > 0) or !std.math.isFinite(dt)) return;
     const gyro = imu.angular_velocity - vio.bg;
     const accel = imu.linear_acceleration;
-    vio.q = math.normalize4f(math.quaternionMul(vio.q, quatFromRotationVector(gyro * @as(Vector3f, @splat(dt)))));
+    const dt32: f32 = @floatCast(dt);
+    vio.q = math.normalize4f(math.quaternionMul(vio.q, quatFromRotationVector(gyro * @as(Vector3f, @splat(dt32)))));
     const a_world = kinematicAccel(vio.q, accel, vio.ba, vio.convention);
-    vio.p += vio.v * @as(Vector3f, @splat(dt)) + a_world * @as(Vector3f, @splat(0.5 * dt * dt));
-    vio.v += a_world * @as(Vector3f, @splat(dt));
+    vio.p += vio.v * @as(Vector3f, @splat(dt32)) + a_world * @as(Vector3f, @splat(0.5 * dt32 * dt32));
+    vio.v += a_world * @as(Vector3f, @splat(dt32));
     propagateCovariance(vio, accel - vio.ba, dt);
 }
 
@@ -588,8 +589,8 @@ fn eightPoint(
 
 fn undistort(kp: Keypoint, fx: f64, fy: f64, cx: f64, cy: f64) Vector2f {
     return .{
-        (@as(f64, kp.x) - cx) / fx,
-        (@as(f64, kp.y) - cy) / fy,
+        @floatCast((@as(f64, kp.x) - cx) / fx),
+        @floatCast((@as(f64, kp.y) - cy) / fy),
     };
 }
 
@@ -633,8 +634,8 @@ fn sampson(a: Keypoint, b: Keypoint, E: [3][3]f64, fx: f64, fy: f64, cx: f64, cy
     const p2: Vector3f = .{ x2[0], x2[1], 1 };
     const Ep1 = mat3Vec(E, p1);
     const Etp2 = mat3Vec(mat3T(E), p2);
-    const err = math.dot3f(p2, Ep1);
-    const denom = Ep1[0] * Ep1[0] + Ep1[1] * Ep1[1] + Etp2[0] * Etp2[0] + Etp2[1] * Etp2[1];
+    const err: f64 = math.dot3f(p2, Ep1);
+    const denom: f64 = @as(f64, Ep1[0]) * Ep1[0] + @as(f64, Ep1[1]) * Ep1[1] + @as(f64, Etp2[0]) * Etp2[0] + @as(f64, Etp2[1]) * Etp2[1];
     if (denom < 1e-18) return std.math.inf(f64);
     return (err * err) / denom;
 }
@@ -666,7 +667,7 @@ fn recoverPose(
     };
     const R1 = mat3Mul(mat3Mul(U, W), mat3T(V));
     const R2 = mat3Mul(mat3Mul(U, mat3T(W)), mat3T(V));
-    const t: Vector3f = .{ U[0][2], U[1][2], U[2][2] };
+    const t: Vector3f = .{ @floatCast(U[0][2]), @floatCast(U[1][2]), @floatCast(U[2][2]) };
     const candidates = [_]struct { R: [3][3]f64, t: Vector3f }{
         .{ .R = R1, .t = t },
         .{ .R = R1, .t = -t },
@@ -882,12 +883,12 @@ pub fn ekfUpdatePose(vio: *VioState, z_p: Vector3f, z_q: Quaternionf) void {
     var innov: [6]f64 = undefined;
     const dp = z_p - vio.p;
     const dq = math.quaternionToRotationVector(math.quaternionMul(math.quaternionConjugate(vio.q), z_q));
-    innov[0] = dp[0];
-    innov[1] = dp[1];
-    innov[2] = dp[2];
-    innov[3] = dq[0];
-    innov[4] = dq[1];
-    innov[5] = dq[2];
+    innov[0] = @floatCast(dp[0]);
+    innov[1] = @floatCast(dp[1]);
+    innov[2] = @floatCast(dp[2]);
+    innov[3] = @floatCast(dq[0]);
+    innov[4] = @floatCast(dq[1]);
+    innov[5] = @floatCast(dq[2]);
 
     var H: [6][ekf_n]f64 = @splat(@splat(0));
     for (0..3) |i| {
@@ -926,11 +927,11 @@ pub fn ekfUpdatePose(vio: *VioState, z_p: Vector3f, z_q: Quaternionf) void {
         for (0..6) |c| s += K[r][c] * innov[c];
         dx[r] = s;
     }
-    vio.p += .{ dx[0], dx[1], dx[2] };
-    vio.v += .{ dx[3], dx[4], dx[5] };
-    vio.q = math.normalize4f(math.quaternionMul(vio.q, quatFromRotationVector(.{ dx[6], dx[7], dx[8] })));
-    vio.ba += .{ dx[9], dx[10], dx[11] };
-    vio.bg += .{ dx[12], dx[13], dx[14] };
+    vio.p += .{ @floatCast(dx[0]), @floatCast(dx[1]), @floatCast(dx[2]) };
+    vio.v += .{ @floatCast(dx[3]), @floatCast(dx[4]), @floatCast(dx[5]) };
+    vio.q = math.normalize4f(math.quaternionMul(vio.q, quatFromRotationVector(.{ @floatCast(dx[6]), @floatCast(dx[7]), @floatCast(dx[8]) })));
+    vio.ba += .{ @floatCast(dx[9]), @floatCast(dx[10]), @floatCast(dx[11]) };
+    vio.bg += .{ @floatCast(dx[12]), @floatCast(dx[13]), @floatCast(dx[14]) };
 
     var IKH: [ekf_n][ekf_n]f64 = @splat(@splat(0));
     for (0..ekf_n) |i| IKH[i][i] = 1;
@@ -964,10 +965,10 @@ pub fn ekfUpdatePose(vio: *VioState, z_p: Vector3f, z_q: Quaternionf) void {
 
 fn rotationMatrix(q_in: Quaternionf) [3][3]f64 {
     const q = math.normalize4f(q_in);
-    const x = q[0];
-    const y = q[1];
-    const z = q[2];
-    const w = q[3];
+    const x: f64 = q[0];
+    const y: f64 = q[1];
+    const z: f64 = q[2];
+    const w: f64 = q[3];
     return .{
         .{ 1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w) },
         .{ 2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w) },
@@ -980,25 +981,25 @@ fn quatFromMatrix(R: [3][3]f64) Quaternionf {
     var q: Quaternionf = undefined;
     if (t > 0) {
         const s = @sqrt(t + 1.0) * 2;
-        q = .{ (R[2][1] - R[1][2]) / s, (R[0][2] - R[2][0]) / s, (R[1][0] - R[0][1]) / s, 0.25 * s };
+        q = .{ @floatCast((R[2][1] - R[1][2]) / s), @floatCast((R[0][2] - R[2][0]) / s), @floatCast((R[1][0] - R[0][1]) / s), @floatCast(0.25 * s) };
     } else if (R[0][0] > R[1][1] and R[0][0] > R[2][2]) {
         const s = @sqrt(1.0 + R[0][0] - R[1][1] - R[2][2]) * 2;
-        q = .{ 0.25 * s, (R[0][1] + R[1][0]) / s, (R[0][2] + R[2][0]) / s, (R[2][1] - R[1][2]) / s };
+        q = .{ @floatCast(0.25 * s), @floatCast((R[0][1] + R[1][0]) / s), @floatCast((R[0][2] + R[2][0]) / s), @floatCast((R[2][1] - R[1][2]) / s) };
     } else if (R[1][1] > R[2][2]) {
         const s = @sqrt(1.0 + R[1][1] - R[0][0] - R[2][2]) * 2;
-        q = .{ (R[0][1] + R[1][0]) / s, 0.25 * s, (R[1][2] + R[2][1]) / s, (R[0][2] - R[2][0]) / s };
+        q = .{ @floatCast((R[0][1] + R[1][0]) / s), @floatCast(0.25 * s), @floatCast((R[1][2] + R[2][1]) / s), @floatCast((R[0][2] - R[2][0]) / s) };
     } else {
         const s = @sqrt(1.0 + R[2][2] - R[0][0] - R[1][1]) * 2;
-        q = .{ (R[0][2] + R[2][0]) / s, (R[1][2] + R[2][1]) / s, 0.25 * s, (R[1][0] - R[0][1]) / s };
+        q = .{ @floatCast((R[0][2] + R[2][0]) / s), @floatCast((R[1][2] + R[2][1]) / s), @floatCast(0.25 * s), @floatCast((R[1][0] - R[0][1]) / s) };
     }
     return math.normalize4f(q);
 }
 
 fn skew(v: Vector3f) [3][3]f64 {
     return .{
-        .{ 0, -v[2], v[1] },
-        .{ v[2], 0, -v[0] },
-        .{ -v[1], v[0], 0 },
+        .{ 0, -@as(f64, v[2]), v[1] },
+        .{ v[2], 0, -@as(f64, v[0]) },
+        .{ -@as(f64, v[1]), v[0], 0 },
     };
 }
 
@@ -1021,10 +1022,13 @@ fn mat3T(A: [3][3]f64) [3][3]f64 {
 }
 
 fn mat3Vec(A: [3][3]f64, v: Vector3f) Vector3f {
+    const x: f64 = v[0];
+    const y: f64 = v[1];
+    const z: f64 = v[2];
     return .{
-        A[0][0] * v[0] + A[0][1] * v[1] + A[0][2] * v[2],
-        A[1][0] * v[0] + A[1][1] * v[1] + A[1][2] * v[2],
-        A[2][0] * v[0] + A[2][1] * v[1] + A[2][2] * v[2],
+        @floatCast(A[0][0] * x + A[0][1] * y + A[0][2] * z),
+        @floatCast(A[1][0] * x + A[1][1] * y + A[1][2] * z),
+        @floatCast(A[2][0] * x + A[2][1] * y + A[2][2] * z),
     };
 }
 
@@ -1178,11 +1182,11 @@ fn svd3(A: [3][3]f64, U: *[3][3]f64, S: *[3]f64, V: *[3][3]f64) void {
         }
     }
     for (0..3) |c| {
-        const vcol: Vector3f = .{ V[0][c], V[1][c], V[2][c] };
-        const ucol = if (S[c] > 1e-12) mat3Vec(A, vcol) / @as(Vector3f, @splat(S[c])) else fallbackU(U, c);
-        U[0][c] = ucol[0];
-        U[1][c] = ucol[1];
-        U[2][c] = ucol[2];
+        const vcol: Vector3f = .{ @floatCast(V[0][c]), @floatCast(V[1][c]), @floatCast(V[2][c]) };
+        const ucol = if (S[c] > 1e-12) mat3Vec(A, vcol) / @as(Vector3f, @splat(@as(f32, @floatCast(S[c])))) else fallbackU(U, c);
+        U[0][c] = @floatCast(ucol[0]);
+        U[1][c] = @floatCast(ucol[1]);
+        U[2][c] = @floatCast(ucol[2]);
     }
     orthonormalizeU(U);
 }
@@ -1197,8 +1201,8 @@ fn fallbackU(U: *const [3][3]f64, c: usize) Vector3f {
 }
 
 fn orthonormalizeU(U: *[3][3]f64) void {
-    var col0: Vector3f = .{ U[0][0], U[1][0], U[2][0] };
-    var col1: Vector3f = .{ U[0][1], U[1][1], U[2][1] };
+    var col0: Vector3f = .{ @floatCast(U[0][0]), @floatCast(U[1][0]), @floatCast(U[2][0]) };
+    var col1: Vector3f = .{ @floatCast(U[0][1]), @floatCast(U[1][1]), @floatCast(U[2][1]) };
     if (math.length3f(col0) < 1e-9) col0 = .{ 1, 0, 0 };
     col0 = math.normalize3f(col0);
     col1 = col1 - col0 * @as(Vector3f, @splat(math.dot3f(col0, col1)));
@@ -1206,15 +1210,15 @@ fn orthonormalizeU(U: *[3][3]f64) void {
     if (math.length3f(col1) < 1e-9) col1 = math.cross3f(col0, .{ 0, 1, 0 });
     col1 = math.normalize3f(col1);
     const col2 = math.cross3f(col0, col1);
-    U[0][0] = col0[0];
-    U[1][0] = col0[1];
-    U[2][0] = col0[2];
-    U[0][1] = col1[0];
-    U[1][1] = col1[1];
-    U[2][1] = col1[2];
-    U[0][2] = col2[0];
-    U[1][2] = col2[1];
-    U[2][2] = col2[2];
+    U[0][0] = @floatCast(col0[0]);
+    U[1][0] = @floatCast(col0[1]);
+    U[2][0] = @floatCast(col0[2]);
+    U[0][1] = @floatCast(col1[0]);
+    U[1][1] = @floatCast(col1[1]);
+    U[2][1] = @floatCast(col1[2]);
+    U[0][2] = @floatCast(col2[0]);
+    U[1][2] = @floatCast(col2[1]);
+    U[2][2] = @floatCast(col2[2]);
 }
 
 fn eigenSym3(A_in: [3][3]f64, V: *[3][3]f64, evals: *[3]f64) void {
@@ -1356,9 +1360,9 @@ test "IMU propagate integrates constant acceleration" {
     const dt = 0.1;
     var i: u32 = 0;
     while (i < 10) : (i += 1) propagateImu(&vio, imu, dt);
-    try std.testing.expectApproxEqAbs(@as(f64, 0.5), vio.p[0], 1e-9);
-    try std.testing.expectApproxEqAbs(@as(f64, 1.0), vio.v[0], 1e-9);
-    try std.testing.expectApproxEqAbs(@as(f64, 0.0), vio.p[2], 1e-9);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.5), vio.p[0], 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), vio.v[0], 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), vio.p[2], 1e-5);
 }
 
 test "EKF visual update reduces pose error versus IMU-only drift" {
@@ -1386,7 +1390,7 @@ test "essential matrix recovers known two-view pose" {
     const cx = 48.0;
     const cy = 48.0;
     const yaw: f64 = 0.08;
-    const R_true = rotationMatrix(.{ 0, 0, @sin(yaw / 2.0), @cos(yaw / 2.0) });
+    const R_true = rotationMatrix(.{ 0, 0, @floatCast(@sin(yaw / 2.0)), @floatCast(@cos(yaw / 2.0)) });
     const t_true: Vector3f = .{ 0.15, 0.02, 0.03 };
     var prev: [24]Keypoint = undefined;
     var curr: [24]Keypoint = undefined;
@@ -1395,14 +1399,14 @@ test "essential matrix recovers known two-view pose" {
     var i: i32 = 0;
     while (i < 24) : (i += 1) {
         const X: Vector3f = .{
-            0.15 * @as(f64, @floatFromInt(@mod(i, 6))) - 0.4,
-            0.12 * @as(f64, @floatFromInt(@divTrunc(i, 6))) - 0.2,
-            2.0 + 0.05 * @as(f64, @floatFromInt(@mod(i, 5))),
+            0.15 * @as(f32, @floatFromInt(@mod(i, 6))) - 0.4,
+            0.12 * @as(f32, @floatFromInt(@divTrunc(i, 6))) - 0.2,
+            2.0 + 0.05 * @as(f32, @floatFromInt(@mod(i, 5))),
         };
         const X2 = mat3Vec(R_true, X) + t_true;
         if (X[2] <= 0.1 or X2[2] <= 0.1) continue;
-        prev[n] = .{ .x = @floatCast(fx * X[0] / X[2] + cx), .y = @floatCast(fy * X[1] / X[2] + cy) };
-        curr[n] = .{ .x = @floatCast(fx * X2[0] / X2[2] + cx), .y = @floatCast(fy * X2[1] / X2[2] + cy) };
+        prev[n] = .{ .x = @floatCast(fx * @as(f64, X[0]) / @as(f64, X[2]) + cx), .y = @floatCast(fy * @as(f64, X[1]) / @as(f64, X[2]) + cy) };
+        curr[n] = .{ .x = @floatCast(fx * @as(f64, X2[0]) / @as(f64, X2[2]) + cx), .y = @floatCast(fy * @as(f64, X2[1]) / @as(f64, X2[2]) + cy) };
         matches[n] = .{ .prev = @intCast(n), .curr = @intCast(n) };
         n += 1;
     }

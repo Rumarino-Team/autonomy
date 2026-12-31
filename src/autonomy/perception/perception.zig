@@ -17,7 +17,7 @@ pub const PerceptionContext = struct {
     estimated_position: math.Vector3f,
     image_width: u32,
     image_height: u32,
-    estimated_depth: f64,
+    estimated_depth: f32,
 
 
 

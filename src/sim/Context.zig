@@ -26,7 +26,7 @@ pub const Configuration = struct {
 pub const ControlContext = controller.ControlContext(Configuration.robot.thruster_count);
 
 pub const State = struct {
-    simulator: simulator.SimulationWorldContext = undefined,
+    simulator: simulator.SimulationRuntime = undefined,
     visualizer: visualizer.VisualizerContext = .{},
     sensor: sensor_types.SimulatedSensorContext = .{},
     control: ControlContext = undefined,

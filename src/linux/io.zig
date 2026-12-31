@@ -329,9 +329,9 @@ pub const networking = struct {
         // x86_64 is little-endian, so the wire layout already matches.
         control_ctx.odometry.rotation_gate *= packet.pid_constants.rotation_gate;
         inline for (0..6) |i| {
-            control_ctx.odometry.kp[i] *= packet.pid_constants.kp[i];
-            control_ctx.odometry.ki[i] *= packet.pid_constants.ki[i];
-            control_ctx.odometry.kd[i] *= packet.pid_constants.kd[i];
+            control_ctx.odometry.kp[i] *= @floatCast(packet.pid_constants.kp[i]);
+            control_ctx.odometry.ki[i] *= @floatCast(packet.pid_constants.ki[i]);
+            control_ctx.odometry.kd[i] *= @floatCast(packet.pid_constants.kd[i]);
         }
         net_ctx.received_packets +%= 1;
     }
@@ -577,8 +577,8 @@ const zed_hid = struct {
     const rep_stream_status: u8 = 0x32;
     const cmd_ping: u8 = 0xf2;
 
-    const acc_scale: f64 = 9.8189 * (8.0 / 32768.0);
-    const gyro_scale_deg: f64 = 1000.0 / 32768.0;
+    const acc_scale: f32 = 9.8189 * (8.0 / 32768.0);
+    const gyro_scale_deg: f32 = 1000.0 / 32768.0;
     const temp_scale: f32 = 0.01;
     const ping_period: u32 = 400;
 
@@ -628,17 +628,17 @@ const zed_hid = struct {
             const aY = std.mem.readInt(i16, buf[18..20], .little);
             const aZ = std.mem.readInt(i16, buf[20..22], .little);
             const imu_temp = std.mem.readInt(i16, buf[28..30], .little);
-            const gyro_to_rad = std.math.pi / 180.0;
+            const gyro_to_rad: f32 = std.math.pi / 180.0;
             return .{
                 .linear_acceleration = .{
-                    @as(f64, @floatFromInt(aX)) * acc_scale,
-                    @as(f64, @floatFromInt(aY)) * acc_scale,
-                    @as(f64, @floatFromInt(aZ)) * acc_scale,
+                    @as(f32, @floatFromInt(aX)) * acc_scale,
+                    @as(f32, @floatFromInt(aY)) * acc_scale,
+                    @as(f32, @floatFromInt(aZ)) * acc_scale,
                 },
                 .angular_velocity = .{
-                    @as(f64, @floatFromInt(gX)) * gyro_scale_deg * gyro_to_rad,
-                    @as(f64, @floatFromInt(gY)) * gyro_scale_deg * gyro_to_rad,
-                    @as(f64, @floatFromInt(gZ)) * gyro_scale_deg * gyro_to_rad,
+                    @as(f32, @floatFromInt(gX)) * gyro_scale_deg * gyro_to_rad,
+                    @as(f32, @floatFromInt(gY)) * gyro_scale_deg * gyro_to_rad,
+                    @as(f32, @floatFromInt(gZ)) * gyro_scale_deg * gyro_to_rad,
                 },
                 .orientation = null,
                 .magnetic_field = null,
@@ -762,10 +762,10 @@ const zed_spsc = struct {
     /// Provisional record size used until a hardware dump confirms the layout.
     const provisional_sample_len = 32;
 
-    const acc_range_g: f64 = 12.0;
-    const gyro_range_dps: f64 = 1000.0;
-    const accel_scale: f64 = acc_range_g * 9.80665 / 32768.0;
-    const gyro_scale_rad: f64 = (gyro_range_dps / 32768.0) * (std.math.pi / 180.0);
+    const acc_range_g: f32 = 12.0;
+    const gyro_range_dps: f32 = 1000.0;
+    const accel_scale: f32 = acc_range_g * 9.80665 / 32768.0;
+    const gyro_scale_rad: f32 = (gyro_range_dps / 32768.0) * (std.math.pi / 180.0);
 
     pub const Device = struct {
         fd: linux.fd_t,
@@ -834,14 +834,14 @@ const zed_spsc = struct {
         const gz = std.mem.readInt(i16, raw[18..20], .little);
         return .{
             .linear_acceleration = .{
-                @as(f64, @floatFromInt(ax)) * accel_scale,
-                @as(f64, @floatFromInt(ay)) * accel_scale,
-                @as(f64, @floatFromInt(az)) * accel_scale,
+                @as(f32, @floatFromInt(ax)) * accel_scale,
+                @as(f32, @floatFromInt(ay)) * accel_scale,
+                @as(f32, @floatFromInt(az)) * accel_scale,
             },
             .angular_velocity = .{
-                @as(f64, @floatFromInt(gx)) * gyro_scale_rad,
-                @as(f64, @floatFromInt(gy)) * gyro_scale_rad,
-                @as(f64, @floatFromInt(gz)) * gyro_scale_rad,
+                @as(f32, @floatFromInt(gx)) * gyro_scale_rad,
+                @as(f32, @floatFromInt(gy)) * gyro_scale_rad,
+                @as(f32, @floatFromInt(gz)) * gyro_scale_rad,
             },
             .orientation = null,
             .magnetic_field = null,

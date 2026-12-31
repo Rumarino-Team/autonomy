@@ -14,7 +14,7 @@ const perception_mod = @import("../autonomy/perception/perception.zig");
 const mission = @import("../autonomy/mission/missionv1.zig");
 const Configuration = sim_context.Configuration;
 const ControlContext = sim_context.ControlContext;
-const World = if (simulator_enabled) sim.SimulationWorldContext else opaque {};
+const World = if (simulator_enabled) sim.SimulationRuntime else opaque {};
 
 pub const VisualizerContext = struct {
     enabled: bool = false,
@@ -453,7 +453,7 @@ const Gui = struct {
             .observed = gainsOf(control.odometry),
             .position_error = picture3(control.force_error),
             .attitude_error = picture3(attitude),
-            .depth = perception.estimated_depth,
+            .depth = @floatCast(perception.estimated_depth),
             .depth_ok = perception.position_ok[2],
             .step = mission_ctx.step(),
             .position = picture3(pose.pos),
@@ -494,7 +494,7 @@ const Gui = struct {
         rl.clearBackground(.{ .r = 12, .g = 18, .b = 28, .a = 255 });
         rl.beginMode3D(camera);
         drawFollowingGrid(sub);
-        self.meshes.draw(world.states);
+        self.meshes.draw(world.states[0..]);
         rl.drawLine3D(sub, .{ .x = sub.x, .y = 0, .z = sub.z }, rl.fade(rl.Color.sky_blue, 0.45));
         drawBox(narrow3(pos), narrowQuat(quat), .{ 0.35, 0.8, 0.22 }, rl.Color.sky_blue);
         const nose = math.quaternionRotate(quat, .{ 0, 1, 0 });
@@ -546,12 +546,12 @@ fn thrusterCount(control: *const ControlContext) usize {
 }
 
 fn readGain(odometry: controller.OdometryPid, index: usize) f64 {
-    const values: [6]f64 = switch (index / 6) {
+    const values: [6]f32 = switch (index / 6) {
         0 => odometry.kp,
         1 => odometry.ki,
         else => odometry.kd,
     };
-    return values[index % 6];
+    return @floatCast(values[index % 6]);
 }
 
 fn writeGain(odometry: *controller.OdometryPid, index: usize, value: f64) void {
@@ -560,38 +560,37 @@ fn writeGain(odometry: *controller.OdometryPid, index: usize, value: f64) void {
         1 => &odometry.ki,
         else => &odometry.kd,
     };
-    var values: [6]f64 = slot.*;
-    values[index % 6] = value;
+    var values: [6]f32 = slot.*;
+    values[index % 6] = @floatCast(value);
     slot.* = values;
 }
 
 fn gainsOf(odometry: controller.OdometryPid) [18]f64 {
     var out: [18]f64 = undefined;
-    const kp: [6]f64 = odometry.kp;
-    const ki: [6]f64 = odometry.ki;
-    const kd: [6]f64 = odometry.kd;
-    @memcpy(out[0..6], &kp);
-    @memcpy(out[6..12], &ki);
-    @memcpy(out[12..18], &kd);
+    inline for (0..6) |i| {
+        out[i] = @floatCast(odometry.kp[i]);
+        out[6 + i] = @floatCast(odometry.ki[i]);
+        out[12 + i] = @floatCast(odometry.kd[i]);
+    }
     return out;
 }
 
 fn picture3(v: math.Vector3f) [3]f64 {
-    return .{ v[0], v[1], v[2] };
+    return .{ @floatCast(v[0]), @floatCast(v[1]), @floatCast(v[2]) };
 }
 
 fn axisAngle(axis: math.Vector3f, angle: f64) math.Quaternionf {
-    const half = angle * 0.5;
+    const half: f32 = @floatCast(angle * 0.5);
     const sine = @sin(half);
     return .{ axis[0] * sine, axis[1] * sine, axis[2] * sine, @cos(half) };
 }
 
 fn narrow3(v: math.Vector3f) [3]f32 {
-    return .{ @floatCast(v[0]), @floatCast(v[1]), @floatCast(v[2]) };
+    return .{ v[0], v[1], v[2] };
 }
 
 fn narrowQuat(q: math.Quaternionf) [4]f32 {
-    return .{ @floatCast(q[0]), @floatCast(q[1]), @floatCast(q[2]), @floatCast(q[3]) };
+    return .{ q[0], q[1], q[2], q[3] };
 }
 
 fn normalizeQuaternion(quat: *math.Quaternionf) void {
@@ -629,20 +628,20 @@ fn drawBox(pos: [3]f32, quat: [4]f32, size: [3]f32, color_box: rl.Color) void {
         for (signs) |sy| {
             for (signs) |sz| {
                 const local: math.Vector3f = .{
-                    @as(f64, sx) * size[0] * 0.5,
-                    @as(f64, sy) * size[1] * 0.5,
-                    @as(f64, sz) * size[2] * 0.5,
+                    sx * size[0] * 0.5,
+                    sy * size[1] * 0.5,
+                    sz * size[2] * 0.5,
                 };
                 const rotated = math.quaternionRotate(.{
-                    @as(f64, quat[0]),
-                    @as(f64, quat[1]),
-                    @as(f64, quat[2]),
-                    @as(f64, quat[3]),
+                    quat[0],
+                    quat[1],
+                    quat[2],
+                    quat[3],
                 }, local);
                 corners[n] = toRay(.{
-                    pos[0] + @as(f32, @floatCast(rotated[0])),
-                    pos[1] + @as(f32, @floatCast(rotated[1])),
-                    pos[2] + @as(f32, @floatCast(rotated[2])),
+                    pos[0] + rotated[0],
+                    pos[1] + rotated[1],
+                    pos[2] + rotated[2],
                 });
                 n += 1;
             }
@@ -693,7 +692,7 @@ pub const VisualizerMeshCache = struct {
         var list: std.ArrayList(Entry) = .empty;
         errdefer deinitEntries(allocator, list.items);
 
-        for (scene.objects, 0..) |slot, body_index| {
+        for (scene.compiled.objects, 0..) |slot, body_index| {
             const entity = slot.body();
             const collider_head = slot.body().collider_children;
             const collider_count: usize = @intCast(collider_head.count);
@@ -733,7 +732,7 @@ pub const VisualizerMeshCache = struct {
         for (self.entries) |entry| {
             if (entry.body_index >= bodies.len) continue;
             const body = bodies[entry.body_index];
-            const collider_pose: runtime.Pose = .{ .pos = sim.fromAbi3(entry.collider_pos), .quat = sim.fromAbi4(entry.collider_quat) };
+            const collider_pose: runtime.Pose = .{ .pos = sim.vec3(entry.collider_pos), .quat = sim.quat4(entry.collider_quat) };
             const world = sim.poseCompose(sim.bodyPose(body), collider_pose);
             const transform = poseMatrix(world);
             rl.drawMesh(entry.mesh, entry.material, transform);
@@ -826,7 +825,7 @@ fn entityColor(body_index: usize, cls: u8) rl.Color {
 }
 
 fn abiToRay(v: runtime.Vec3) rl.Vector3 {
-    return .{ .x = @floatCast(v[0]), .y = @floatCast(-v[2]), .z = @floatCast(-v[1]) };
+    return .{ .x = v[0], .y = -v[2], .z = -v[1] };
 }
 
 fn poseMatrix(pose: runtime.Pose) rl.Matrix {

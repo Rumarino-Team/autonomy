@@ -4,16 +4,65 @@ const math = @import("../math.zig");
 const context = @import("../Context.zig");
 const sensor_types = @import("sensors.zig");
 const SimulationWorld = @import("SimulationWorld.zig");
-const SimSession = SimulationWorld.SimulationWorldContext;
+const SimSession = SimulationWorld.SimulationRuntime;
 const abi = @import("Abi.zig");
 const runtime = abi.runtime;
 const compile = abi.compile;
 const Sensor = sensor_types.SimulatedSensorContext;
 
+const default_pose = runtime.Pose{ .pos = @splat(0), .quat = .{ 0, 0, 0, 1 } };
+
+pub const SensorKind = enum(u32) { pose, imu, pressure, camera };
+pub const AxisMask = u3;
+pub const Tracking = struct { position_axes: AxisMask, attitude_axes: AxisMask };
+pub const Camera = struct {
+    width: u32,
+    height: u32,
+    horizontal_fov: f64,
+    near_range: f64,
+    far_range: f64,
+};
+pub const SensorIndex = enum(usize) { _ };
+pub const Routing = std.EnumArray(SensorKind, ?SensorIndex);
+pub const Detection = struct {
+    id: u32,
+    cls: u32,
+    pose: runtime.Pose,
+    size: runtime.Vec3,
+    x0: u32 = 0,
+    y0: u32 = 0,
+    x1: u32 = 0,
+    y1: u32 = 0,
+};
+pub const Imu = struct { orientation: runtime.Quat, gyro: runtime.Vec3, accel: runtime.Vec3 };
+pub const SensorSample = struct {
+    tick: u64 = 0,
+    value: ?union(SensorKind) {
+        pose: struct { pose: runtime.Pose, axes: Tracking },
+        imu: Imu,
+        pressure: f32,
+        camera: struct { pose: runtime.Pose, objects: []const Detection },
+    } = null,
+};
+pub const Observation = struct {
+    body: runtime.Pose = default_pose,
+    position_axes: AxisMask = 0,
+    attitude_axes: AxisMask = 0,
+    image_width: u32 = 0,
+    image_height: u32 = 0,
+    camera: runtime.Pose = default_pose,
+    imu: runtime.Quat = .{ 0, 0, 0, 1 },
+    gyro: runtime.Vec3 = @splat(0),
+    accel: runtime.Vec3 = @splat(0),
+    depth: f32 = 0,
+    depth_ok: bool = false,
+    objects: []const Detection = &.{},
+};
+
 pub const sensors = struct {
     pub fn captureSimulation(sim: *sensor_types.SensorSimulatedData, world: *const SimSession) !void {
         if (!world.live) return error.SimulationNotInitialized;
-        if (sim.samples.len != world.sensor_len) return error.SensorScratchMissing;
+        if (sim.samples.len != world.compiled.sensor_len) return error.SensorScratchMissing;
 
         const samples = sim.samples;
         const detections = sim.detections;
@@ -38,7 +87,7 @@ pub const sensors = struct {
         sim.accel = obs.accel;
         sim.gyro = obs.gyro;
         sim.imu_quat = obs.imu;
-        sim.pressure_depth = @floatCast(obs.depth);
+        sim.pressure_depth = obs.depth;
         sim.pressure_depth_ok = obs.depth_ok;
         sim.ground_truth.active = true;
         sim.ground_truth.camera_pose = obs.body;
@@ -64,14 +113,14 @@ pub const sensors = struct {
             sim.ground_truth.objects_len += 1;
         }
         sim.tick_duration = SimulationWorld.tickDuration(world);
-        sim.linear_velocity = SimulationWorld.fromAbi3(world.states[0].linear_vel);
+        sim.linear_velocity = world.states[0].linear_vel;
     }
 
     fn initSimulation(sim: *sensor_types.SensorSimulatedData, world: *const SimSession) !void {
         if (!world.live) return error.SimulationNotInitialized;
-        sim.samples = try world.allocator.alloc(runtime.SensorSample, world.sensor_len);
+        sim.samples = try world.allocator.alloc(SensorSample, world.compiled.sensor_len);
         errdefer world.allocator.free(sim.samples);
-        sim.detections = try world.allocator.alloc(runtime.Detection, world.sensor_len * world.objects.len);
+        sim.detections = try world.allocator.alloc(Detection, world.compiled.sensor_len * world.compiled.objects.len);
         @memset(sim.samples, .{});
     }
 
@@ -83,19 +132,20 @@ pub const sensors = struct {
     }
 
     /// Samples every due robot sensor from `world`, then assembles the body-frame observation.
-    fn sampleWorld(sim: *sensor_types.SensorSimulatedData, world: *const SimSession) !runtime.Observation {
-        const bodies = world.states;
-        const previous_linear = world.previous_linear;
-        const previous_angular = world.previous_angular;
+    fn sampleWorld(sim: *sensor_types.SensorSimulatedData, world: *const SimSession) !Observation {
+        const bodies = world.states[0..];
+        const previous_linear = world.previous_linear[0..];
+        const previous_angular = world.previous_angular[0..];
         const tick = world.tick;
         const dt = timestep(world);
-        const robot_entity = world.objects[0].robot();
-        const sensor_column = world.robot_catalog.column("sensors");
-        const links = world.robot_catalog.column("link_head_references");
-        var routing = runtime.Routing.initFill(null);
-        for (0..world.sensor_len) |index| {
+        const compiled = world.compiled;
+        const robot_entity = compiled.objects[0].robot();
+        const sensor_column = compiled.robot_catalog.column("sensors");
+        const links = compiled.robot_catalog.column("link_head_references");
+        var routing = Routing.initFill(null);
+        for (0..compiled.sensor_len) |index| {
             const record = compile.childAt(compile.Sensor, sensor_column, links, robot_entity.sensor_children, index);
-            const kind: runtime.SensorKind = @fromBackingInt(@intCast(@backingInt(record.kind)));
+            const kind: SensorKind = @fromBackingInt(@intCast(@backingInt(record.kind)));
             routing.set(kind, @fromBackingInt(@intCast(index)));
             const reading = &sim.samples[index];
             if (tick != 0 and tick % record.period_ticks != 0) continue;
@@ -104,22 +154,23 @@ pub const sensors = struct {
 
             const body_index = compile.sceneBodyIndex(links, record.scene_bodies);
             const body = bodies[body_index];
-            const mount = SimulationWorld.poseCompose(SimulationWorld.bodyPose(body), .{ .pos = fromAbi3(record.pos), .quat = fromAbi4(record.quat) });
+            const mount = SimulationWorld.poseCompose(SimulationWorld.bodyPose(body), .{ .pos = SimulationWorld.vec3(record.pos), .quat = SimulationWorld.quat4(record.quat) });
             reading.value = switch (record.kind) {
                 .pose => .{ .pose = .{
                     .pose = mount,
                     .axes = .{ .position_axes = @intCast(record.position_axes), .attitude_axes = @intCast(record.attitude_axes) },
                 } },
                 .imu => blk: {
-                    const arm = mount.pos - fromAbi3(body.com);
-                    const alpha = (fromAbi3(body.angular_vel) - fromAbi3(previous_angular[body_index])) * @as(runtime.Vec3, @splat(1 / dt));
-                    const acceleration = (fromAbi3(body.linear_vel) - fromAbi3(previous_linear[body_index])) * @as(runtime.Vec3, @splat(1 / dt)) +
+                    const arm = mount.pos - body.com;
+                    const inv_dt: runtime.Vec3 = @splat(@as(f32, @floatCast(1 / dt)));
+                    const alpha = (body.angular_vel - previous_angular[body_index]) * inv_dt;
+                    const acceleration = (body.linear_vel - previous_linear[body_index]) * inv_dt +
                         math.cross3f(alpha, arm) +
-                        math.cross3f(fromAbi3(body.angular_vel), math.cross3f(fromAbi3(body.angular_vel), arm));
+                        math.cross3f(body.angular_vel, math.cross3f(body.angular_vel, arm));
                     break :blk .{ .imu = .{
                         .orientation = mount.quat,
-                        .gyro = math.quaternionRotate(math.quaternionConjugate(mount.quat), fromAbi3(body.angular_vel)),
-                        .accel = math.quaternionRotate(math.quaternionConjugate(mount.quat), acceleration - world.gravity),
+                        .gyro = math.quaternionRotate(math.quaternionConjugate(mount.quat), body.angular_vel),
+                        .accel = math.quaternionRotate(math.quaternionConjugate(mount.quat), acceleration - compiled.gravity),
                     } };
                 },
                 .pressure => .{ .pressure = mount.pos[2] },
@@ -130,18 +181,18 @@ pub const sensors = struct {
             };
         }
 
-        var out: runtime.Observation = .{};
+        var out: Observation = .{};
         const tracking_index = if (routing.get(.pose)) |ref| @backingInt(ref) else null;
         const tracking = if (tracking_index) |index| sim.samples[index].value else null;
         if (tracking) |value| {
             const tracking_sensor = compile.childAt(compile.Sensor, sensor_column, links, robot_entity.sensor_children, tracking_index.?);
-            const mount: runtime.Pose = .{ .pos = fromAbi3(tracking_sensor.pos), .quat = fromAbi4(tracking_sensor.quat) };
+            const mount: runtime.Pose = .{ .pos = SimulationWorld.vec3(tracking_sensor.pos), .quat = SimulationWorld.quat4(tracking_sensor.quat) };
             out.body.quat = math.quaternionMul(value.pose.pose.quat, math.quaternionConjugate(mount.quat));
             out.attitude_axes = value.pose.axes.attitude_axes;
         }
         if (routing.get(.imu)) |ref| if (sim.samples[@backingInt(ref)].value) |value| {
             const s = compile.childAt(compile.Sensor, sensor_column, links, robot_entity.sensor_children, @intCast(@backingInt(ref)));
-            const mount: runtime.Pose = .{ .pos = fromAbi3(s.pos), .quat = fromAbi4(s.quat) };
+            const mount: runtime.Pose = .{ .pos = SimulationWorld.vec3(s.pos), .quat = SimulationWorld.quat4(s.quat) };
             out.imu = math.quaternionMul(value.imu.orientation, math.quaternionConjugate(mount.quat));
             out.gyro = math.quaternionRotate(mount.quat, value.imu.gyro);
             out.accel = math.quaternionRotate(mount.quat, value.imu.accel);
@@ -152,7 +203,7 @@ pub const sensors = struct {
         };
         if (tracking) |value| {
             const s = compile.childAt(compile.Sensor, sensor_column, links, robot_entity.sensor_children, tracking_index.?);
-            const mount: runtime.Pose = .{ .pos = fromAbi3(s.pos), .quat = fromAbi4(s.quat) };
+            const mount: runtime.Pose = .{ .pos = SimulationWorld.vec3(s.pos), .quat = SimulationWorld.quat4(s.quat) };
             if (out.attitude_axes == 7 or math.length3f(mount.pos) == 0) {
                 out.body.pos = value.pose.pose.pos - math.quaternionRotate(out.body.quat, mount.pos);
                 out.position_axes = value.pose.axes.position_axes;
@@ -160,11 +211,11 @@ pub const sensors = struct {
         }
         if (routing.get(.pressure)) |ref| if (sim.samples[@backingInt(ref)].value) |value| {
             const s = compile.childAt(compile.Sensor, sensor_column, links, robot_entity.sensor_children, @intCast(@backingInt(ref)));
-            const mount: runtime.Pose = .{ .pos = fromAbi3(s.pos), .quat = fromAbi4(s.quat) };
+            const mount: runtime.Pose = .{ .pos = SimulationWorld.vec3(s.pos), .quat = SimulationWorld.quat4(s.quat) };
             out.depth = value.pressure;
             out.depth_ok = true;
             if (out.position_axes & 4 == 0 and (out.attitude_axes == 7 or math.length3f(mount.pos) == 0)) {
-                out.body.pos[2] = @floatCast(out.depth - math.quaternionRotate(out.body.quat, mount.pos)[2]);
+                out.body.pos[2] = out.depth - math.quaternionRotate(out.body.quat, mount.pos)[2];
                 out.position_axes |= 4;
             }
         };
@@ -182,7 +233,7 @@ pub const sensors = struct {
         return out;
     }
 
-    fn cameraFrom(record: *const compile.Sensor) runtime.Camera {
+    fn cameraFrom(record: *const compile.Sensor) Camera {
         return .{
             .width = record.width,
             .height = record.height,
@@ -192,17 +243,19 @@ pub const sensors = struct {
         };
     }
 
-    fn project(camera: runtime.Camera, corners: [8]runtime.Vec3, out: *runtime.Detection) bool {
+    fn project(camera: Camera, corners: [8]runtime.Vec3, out: *Detection) bool {
         @setFloatMode(.strict);
-        var x0: f64 = std.math.inf(f64);
-        var y0: f64 = std.math.inf(f64);
-        var x1: f64 = -std.math.inf(f64);
-        var y1: f64 = -std.math.inf(f64);
-        const focal = @as(f64, @floatFromInt(camera.width)) * 0.5 / @tan(camera.horizontal_fov * std.math.pi / 360);
+        var x0: f32 = std.math.inf(f32);
+        var y0: f32 = std.math.inf(f32);
+        var x1: f32 = -std.math.inf(f32);
+        var y1: f32 = -std.math.inf(f32);
+        const focal = @as(f32, @floatFromInt(camera.width)) * 0.5 / @tan(@as(f32, @floatCast(camera.horizontal_fov)) * std.math.pi / 360);
+        const near_range: f32 = @floatCast(camera.near_range);
+        const far_range: f32 = @floatCast(camera.far_range);
         const extendPixel = struct {
-            fn apply(px0: *f64, py0: *f64, px1: *f64, py1: *f64, cam: runtime.Camera, f: f64, p: runtime.Vec3) void {
-                const x = @as(f64, @floatFromInt(cam.width)) * 0.5 + f * p[0] / p[2];
-                const y = @as(f64, @floatFromInt(cam.height)) * 0.5 + f * p[1] / p[2];
+            fn apply(px0: *f32, py0: *f32, px1: *f32, py1: *f32, cam: Camera, f: f32, p: runtime.Vec3) void {
+                const x = @as(f32, @floatFromInt(cam.width)) * 0.5 + f * p[0] / p[2];
+                const y = @as(f32, @floatFromInt(cam.height)) * 0.5 + f * p[1] / p[2];
                 px0.* = @min(px0.*, x);
                 px1.* = @max(px1.*, x);
                 py0.* = @min(py0.*, y);
@@ -217,14 +270,14 @@ pub const sensors = struct {
                 if (a > b) continue;
                 const p = corners[a];
                 const delta = corners[b] - p;
-                var first: f64 = 0;
-                var last: f64 = 1;
-                if (@abs(delta[2]) < 1e-15) {
-                    if (p[2] < camera.near_range or p[2] > camera.far_range) continue;
+                var first: f32 = 0;
+                var last: f32 = 1;
+                if (@abs(delta[2]) < 1e-7) {
+                    if (p[2] < near_range or p[2] > far_range) continue;
                 } else {
-                    var near = (camera.near_range - p[2]) / delta[2];
-                    var far = (camera.far_range - p[2]) / delta[2];
-                    if (near > far) std.mem.swap(f64, &near, &far);
+                    var near = (near_range - p[2]) / delta[2];
+                    var far = (far_range - p[2]) / delta[2];
+                    if (near > far) std.mem.swap(f32, &near, &far);
                     first = @max(first, near);
                     last = @min(last, far);
                     if (first > last) continue;
@@ -233,9 +286,9 @@ pub const sensors = struct {
                 extendPixel(&x0, &y0, &x1, &y1, camera, focal, p + delta * @as(runtime.Vec3, @splat(last)));
             }
         }
-        if (!std.math.isFinite(x0) or x1 < 0 or y1 < 0 or x0 >= @as(f64, @floatFromInt(camera.width)) or y0 >= @as(f64, @floatFromInt(camera.height))) return false;
-        const width: f64 = @floatFromInt(camera.width - 1);
-        const height: f64 = @floatFromInt(camera.height - 1);
+        if (!std.math.isFinite(x0) or x1 < 0 or y1 < 0 or x0 >= @as(f32, @floatFromInt(camera.width)) or y0 >= @as(f32, @floatFromInt(camera.height))) return false;
+        const width: f32 = @floatFromInt(camera.width - 1);
+        const height: f32 = @floatFromInt(camera.height - 1);
         out.x0 = @intFromFloat(@floor(std.math.clamp(x0, 0, width)));
         out.y0 = @intFromFloat(@floor(std.math.clamp(y0, 0, height)));
         out.x1 = @intFromFloat(@ceil(std.math.clamp(x1, 0, width)));
@@ -246,21 +299,22 @@ pub const sensors = struct {
     fn cameraSample(
         scene: *const SimSession,
         sensor: *const compile.Sensor,
-        camera: runtime.Camera,
+        camera: Camera,
         bodies: []const runtime.BodyState,
-        objects: []runtime.Detection,
+        objects: []Detection,
         mount: runtime.Pose,
-    ) []const runtime.Detection {
+    ) []const Detection {
         @setFloatMode(.strict);
         var count: usize = 0;
         const inverse = math.quaternionConjugate(mount.quat);
-        const sensor_body = compile.sceneBodyIndex(scene.robot_catalog.column("link_head_references"), sensor.scene_bodies);
-        for (scene.objects, bodies, 0..) |slot, body, index| {
+        const compiled = scene.compiled;
+        const sensor_body = compile.sceneBodyIndex(compiled.robot_catalog.column("link_head_references"), sensor.scene_bodies);
+        for (compiled.objects, bodies, 0..) |slot, body, index| {
             const e = slot.body();
             if (e.tracked == 0 or index == sensor_body) continue;
-            const lo = scene.local_bounds[index].lo;
-            const hi = scene.local_bounds[index].hi;
-            var observation: runtime.Detection = .{
+            const lo = compiled.local_bounds[index].lo;
+            const hi = compiled.local_bounds[index].hi;
+            var observation: Detection = .{
                 .id = e.id,
                 .cls = e.cls,
                 .pose = blk2: {
@@ -288,15 +342,7 @@ pub const sensors = struct {
     }
 
     fn timestep(world: *const SimSession) f64 {
-        return @as(f64, @floatFromInt(world.dt_numerator)) / @as(f64, @floatFromInt(world.dt_denominator));
-    }
-
-    fn fromAbi3(v: compile.Vec3f) runtime.Vec3 {
-        return .{ @floatCast(v[0]), @floatCast(v[1]), @floatCast(v[2]) };
-    }
-
-    fn fromAbi4(v: compile.Quatf) runtime.Quat {
-        return .{ @floatCast(v[0]), @floatCast(v[1]), @floatCast(v[2]), @floatCast(v[3]) };
+        return @as(f64, @floatFromInt(world.compiled.dt_numerator)) / @as(f64, @floatFromInt(world.compiled.dt_denominator));
     }
 
     fn posePoint(pose: runtime.Pose, point: runtime.Vec3) runtime.Vec3 {

@@ -102,7 +102,7 @@ pub const MissionContext = struct {
     }
 };
 
-pub const Vec = @Vector(3, f64);
+pub const Vec = math.Vector3f;
 pub const Class = enum(u8) { gate = 2, marker = 1, person = 0, bottle = 39 };
 pub const Quat = math.Quaternionf;
 pub const Object = struct {
@@ -197,7 +197,7 @@ pub const Target = struct {
     pub fn reached(self: Target, position: Vec) bool {
         const d = self.position - position;
         const d2 = @reduce(.Add, d * d);
-        return d2 <= self.tolerance_m * self.tolerance_m;
+        return d2 <= @as(f32, @floatCast(self.tolerance_m * self.tolerance_m));
     }
 
     fn validate(self: Target) !void {
@@ -281,7 +281,7 @@ pub const Executor = struct {
         };
     }
 
-    fn appendPass(e: *Executor, object: Object, sign: f64) !void {
+    fn appendPass(e: *Executor, object: Object, sign: f32) !void {
         const half = halfAxes(object);
         const reach = @abs(half.x[1]) + @abs(half.y[1]) + @abs(half.z[1]) + clearance;
         const offset: Vec = .{ 0, sign * reach, 0 };
@@ -296,7 +296,7 @@ pub const Executor = struct {
             const offset: Vec = .{ axis[0], axis[1], 0 };
             const length = @sqrt(@reduce(.Add, offset * offset));
             if (!(length > 1e-6)) return error.DegenerateBox;
-            const corner = obj.position + offset * @as(Vec, @splat(1 + clearance / length));
+            const corner = obj.position + offset * @as(Vec, @splat(1 + @as(f32, @floatCast(clearance)) / length));
             try e.pushGoal(.{ .position = corner, .look_at = obj.position });
         }
     }

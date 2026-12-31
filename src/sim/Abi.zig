@@ -274,19 +274,19 @@ pub const compile = struct {
 pub const runtime = struct {
     const default_pose = Pose{ .pos = @splat(0), .quat = .{ 0, 0, 0, 1 } };
 
-    pub const BodyState = extern struct {
+    pub const BodyState = struct {
         id: u32,
-        pose_pos: compile.Vec3f,
-        pose_quat: compile.Quatf,
-        com: compile.Vec3f,
-        linear_vel: compile.Vec3f,
-        angular_vel: compile.Vec3f,
+        pose_pos: Vec3,
+        pose_quat: Quat,
+        com: Vec3,
+        linear_vel: Vec3,
+        angular_vel: Vec3,
     };
 
-    pub const Wrench = extern struct {
+    pub const Wrench = struct {
         id: u32,
-        force: compile.Vec3f,
-        torque: compile.Vec3f,
+        force: Vec3,
+        torque: Vec3,
     };
 
     pub const RotorState = extern struct {
@@ -296,21 +296,19 @@ pub const runtime = struct {
         thrust: f64,
     };
 
-    pub const Contact = extern struct {
+    pub const Contact = struct {
         a: u32,
         b: u32,
-        position: compile.Vec3f,
-        normal: compile.Vec3f,
+        position: Vec3,
+        normal: Vec3,
         pad: u32,
-        normal_force: f64,
+        normal_force: f32,
     };
 
     pub const Vec3 = runtime_math.Vector3f;
     pub const Quat = runtime_math.Quaternionf;
     pub const Pose = runtime_math.Pose;
 
-    pub const BodyIndex = enum(usize) { robot = 0, _ };
-    pub const SensorIndex = enum(usize) { _ };
     pub const max_hulls = 5;
 
     pub const Mesh = struct {
@@ -331,35 +329,11 @@ pub const runtime = struct {
 
     pub const Motion = enum { static, dynamic, kinematic };
 
-    pub const SensorKind = enum(u32) { pose, imu, pressure, camera };
-    pub const AxisMask = u3;
-    pub const Tracking = struct { position_axes: AxisMask, attitude_axes: AxisMask };
-    pub const Camera = struct {
-        width: u32,
-        height: u32,
-        horizontal_fov: f64,
-        near_range: f64,
-        far_range: f64,
-    };
-    pub const SensorInput = struct {
-        id: u32,
-        body: BodyIndex = .robot,
-        pose: Pose,
-        enabled: bool,
-        period_ticks: u32,
-        settings: union(SensorKind) { pose: Tracking, imu, pressure, camera: Camera },
-
-        pub fn kind(self: SensorInput) SensorKind {
-            return self.settings;
-        }
-    };
-    pub const Routing = std.EnumArray(SensorKind, ?SensorIndex);
-
     pub const Integrator = enum { default, euler, implicit, implicit_fast, rk4 };
     pub const Bounds = struct {
-        position: f64 = 10000,
-        speed: f64 = 1000,
-        angular_speed: f64 = 1000,
+        position: f32 = 10000,
+        speed: f32 = 1000,
+        angular_speed: f32 = 1000,
     };
     pub const Settings = struct {
         dt_numerator: u32 = 1,
@@ -368,7 +342,7 @@ pub const runtime = struct {
         hydro_period: u32 = 7,
         gravity: Vec3 = .{ 0, 0, 9.81 },
         current: Vec3 = @splat(0),
-        water_density: f64 = 1025,
+        water_density: f32 = 1025,
         bounds: Bounds = .{},
 
         pub fn timestep(self: Settings) f64 {
@@ -376,40 +350,4 @@ pub const runtime = struct {
         }
     };
     pub const Force = enum { gravity, hydrodynamics, thrusters };
-
-    pub const Detection = struct {
-        id: u32,
-        cls: u32,
-        pose: Pose,
-        size: Vec3,
-        x0: u32 = 0,
-        y0: u32 = 0,
-        x1: u32 = 0,
-        y1: u32 = 0,
-    };
-    pub const Imu = struct { orientation: Quat, gyro: Vec3, accel: Vec3 };
-    pub const SensorSample = struct {
-        tick: u64 = 0,
-        value: ?union(SensorKind) {
-            pose: struct { pose: Pose, axes: Tracking },
-            imu: Imu,
-            pressure: f64,
-            camera: struct { pose: Pose, objects: []const Detection },
-        } = null,
-    };
-
-    pub const Observation = struct {
-        body: Pose = default_pose,
-        position_axes: AxisMask = 0,
-        attitude_axes: AxisMask = 0,
-        image_width: u32 = 0,
-        image_height: u32 = 0,
-        camera: Pose = default_pose,
-        imu: Quat = .{ 0, 0, 0, 1 },
-        gyro: Vec3 = @splat(0),
-        accel: Vec3 = @splat(0),
-        depth: f64 = 0,
-        depth_ok: bool = false,
-        objects: []const Detection = &.{},
-    };
 };

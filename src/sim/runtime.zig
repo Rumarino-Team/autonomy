@@ -12,11 +12,11 @@ const sim_world = @import("SimulationWorld.zig");
 pub const State = sim_context.State;
 pub const Configuration = sim_context.Configuration;
 
-pub fn init(state: *State, allocator: std.mem.Allocator, io: std.Io) !void {
+pub fn init(state: *State, compiled: *const sim_world.SimulationWorldCompiled, allocator: std.mem.Allocator, io: std.Io) !void {
     Configuration.robot.initAutonomy(&state.control, &state.perception, &state.planning, &state.mission, &state.mission_exec);
     state.mission.mission_id = Configuration.mission_id;
-    try sim_world.SimulationWorldInit(&state.simulator, allocator, io);
-    errdefer sim_world.SimulationWorldDeinit(&state.simulator);
+    try sim_world.SimulationRuntimeInit(&state.simulator, compiled, allocator, io);
+    errdefer sim_world.SimulationRuntimeDeinit(&state.simulator);
     try mission.startMission(&state.mission, &state.mission_exec, Configuration.missions);
     try sensors.init(&state.sensor, &state.simulator);
     errdefer sensors.deinit(&state.sensor, state.simulator.allocator);
@@ -26,7 +26,7 @@ pub fn init(state: *State, allocator: std.mem.Allocator, io: std.Io) !void {
 pub fn deinit(state: *State) void {
     // visualizer.deinit(&state.visualizer);
     sensors.deinit(&state.sensor, state.simulator.allocator);
-    sim_world.SimulationWorldDeinit(&state.simulator);
+    sim_world.SimulationRuntimeDeinit(&state.simulator);
 }
 
 pub fn ComputeTick(state: *State) !void {
@@ -51,7 +51,7 @@ pub fn checkMissionDeadline(state: *State, io: std.Io) !void {
 pub fn run(state: *State, io: std.Io) !void {
     if (state.mission_exec.status == .running) {
         try checkMissionDeadline(state, io);
-        try sim_world.SimulationWorldTick(&state.simulator, state.control.thrusters[0..]);
+        try sim_world.SimulationRuntimeTick(&state.simulator, state.control.thrusters[0..]);
         try sensors.ReceiveSensor(&state.sensor, &state.simulator);
         try ComputeTick(state);
     }
