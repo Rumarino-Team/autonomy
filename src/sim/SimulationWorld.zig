@@ -72,10 +72,10 @@ pub const SimulationWorldContext = struct {
     previous_linear: []compile.Vec3f,
     previous_angular: []compile.Vec3f,
     scratch: []align(@alignOf(f64)) u8,
-    rotors: [runtime.thruster_count]runtime.RotorState = @splat(runtime.RotorState{ .omega = 0, .integral = 0, .torque = 0, .thrust = 0 }),
+    rotors: [Configuration.robot.thruster_count]runtime.RotorState = @splat(runtime.RotorState{ .omega = 0, .integral = 0, .torque = 0, .thrust = 0 }),
     preset_robot: []const u8 = "",
     preset_scene: []const u8 = "",
-    commands: runtime.ThrusterCommands = @splat(0),
+    commands: [Configuration.robot.thruster_count]f64 = @splat(0),
     tick: u64 = 0,
     realtime: bool,
     tam_len: usize,
@@ -132,7 +132,7 @@ pub fn SimulationWorldInit(world: *World, allocator: std.mem.Allocator, io: std.
     };
     const robot_body = compile.bodySlot(&world.robot_catalog, robot_slot);
     const tam_len: usize = @intCast(robot_body.robot().thruster_children.count);
-    if (tam_len == 0 or tam_len > runtime.thruster_count) return error.InvalidThrusterCount;
+    if (tam_len == 0 or tam_len > Configuration.robot.thruster_count) return error.InvalidThrusterCount;
     world.tam_len = tam_len;
 
     var start: ?runtime.Pose = null;
@@ -162,7 +162,7 @@ pub fn SimulationWorldInit(world: *World, allocator: std.mem.Allocator, io: std.
         const thruster_count: usize = @intCast(entity.thruster_children.count);
         const hull_count: usize = @intCast(entity.hull_children.count);
         const sensor_count: usize = @intCast(entity.sensor_children.count);
-        if (thruster_count > runtime.thruster_count or hull_count > runtime.max_hulls or sensor_count > 64)
+        if (thruster_count > Configuration.robot.thruster_count or hull_count > runtime.max_hulls or sensor_count > 64)
             return error.SceneCapacity;
 
         const objects = try allocator.alloc(compile.BodySlot, additional.len + 1);

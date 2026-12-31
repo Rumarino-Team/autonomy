@@ -2,14 +2,13 @@
 const std = @import("std");
 const runtime = @import("runtime.zig");
 
+var state: runtime.State = .{};
+
 pub fn main(init: std.process.Init) !void {
-    const allocator = init.arena.allocator();
-    const state = try allocator.create(runtime.State);
-    state.* = .{};
-    try runtime.init(state, init.io);
-    defer runtime.deinit(state);
+    try runtime.init(&state, init.io);
+    defer runtime.deinit(&state);
 
     std.log.info("linux runtime: hydrus", .{});
 
-    try runtime.run(state, init.io);
+    try runtime.run(&state, init.io);
 }

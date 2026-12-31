@@ -8,16 +8,14 @@ const controller = @import("../autonomy/controller/controller.zig");
 const mission = @import("../autonomy/mission/missionv1.zig");
 const micro = drivers.micro;
 const networking = drivers.networking;
-const hydrus = @import("../robots/auvs/hydrus_auv.zig");
-
 pub const State = linux_context.State;
 pub const Configuration = linux_context.Configuration;
-
 pub const WaitQueue = @import("WaitQueue.zig");
 
 pub fn init(state: *State, io: std.Io) !void {
-    hydrus.initAutonomy(&state.control, &state.perception, &state.planning, &state.mission, &state.mission_exec);
-    try mission.startMission(&state.mission, &state.mission_exec, &mission.robosub);
+    Configuration.robot.initAutonomy(&state.control, &state.perception, &state.planning, &state.mission, &state.mission_exec);
+    state.mission.mission_id = Configuration.mission_id;
+    try mission.startMission(&state.mission, &state.mission_exec, Configuration.missions);
     try sensors.init(&state.sensor);
     errdefer sensors.deinit(&state.sensor);
     try networking.init(&state.networking, io);

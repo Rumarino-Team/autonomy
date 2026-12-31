@@ -44,43 +44,45 @@ const BodyCommand = struct {
 
 
 
-pub const ControlContext = struct {
-    target_position: Vector3,
-    target_velocity: Vector3,
-    target_ibvs_camera_vector: Ibvs_vector,
-    target_orientation: Vector4,
-    target_angular_velocity: Vector3,
-    direct_controlled_translation: ?Vector3,
+pub fn ControlContext(comptime thruster_count: usize) type {
+    return struct {
+        target_position: Vector3,
+        target_velocity: Vector3,
+        target_ibvs_camera_vector: Ibvs_vector,
+        target_orientation: Vector4,
+        target_angular_velocity: Vector3,
+        direct_controlled_translation: ?Vector3,
 
-    odometry: OdometryPid,
-    pose_sum_err: Vector6,
-    pose_prev_err: Vector6,
-    velocity_pid: VelocityPid,
-    velocity_sum_err: Vector6,
-    velocity_prev_err: Vector6,
+        odometry: OdometryPid,
+        pose_sum_err: Vector6,
+        pose_prev_err: Vector6,
+        velocity_pid: VelocityPid,
+        velocity_sum_err: Vector6,
+        velocity_prev_err: Vector6,
 
-    current_ibvs_state: Ibvs_vector,
-    ibvs_center_deadband: f32,
+        current_ibvs_state: Ibvs_vector,
+        ibvs_center_deadband: f32,
 
-    available_vioslam_degress: [context.DOF6]bool,
+        available_vioslam_degress: [context.DOF6]bool,
 
-    tilt_correction: Vector3,
-    force_error: Vector3,
-    pose_prev_timestamp_ns: ?u64,
-    rotation_limit: Vector3,
-    camera_forward: Vector3,
+        tilt_correction: Vector3,
+        force_error: Vector3,
+        pose_prev_timestamp_ns: ?u64,
+        rotation_limit: Vector3,
+        camera_forward: Vector3,
 
-    /// Row i maps the body wrench {Fx, Fy, Fz, Mx, My, Mz} to thruster i. Unused rows stay zero.
-    tam: [context.thruster_count]Vector6,
-    force_directions: math.ThrustDirections,
-    moment_directions: math.ThrustDirections,
-    ibvs_interaction: [ControlVariables][context.IBVSDOF]f64,
-    goal_dist_threshold: f64,
-    thrustor_saturate: f64,
-    /// Written by a peer. Copied onto `thrusters` while the mission is `thruster_control`.
-    commanded_thrusters: [context.thruster_count]f64,
-    thrusters: [context.thruster_count]f64,
-};
+        /// Row i maps the body wrench {Fx, Fy, Fz, Mx, My, Mz} to thruster i. Unused rows stay zero.
+        tam: [thruster_count]Vector6,
+        force_directions: math.ThrustDirections,
+        moment_directions: math.ThrustDirections,
+        ibvs_interaction: [ControlVariables][context.IBVSDOF]f64,
+        goal_dist_threshold: f64,
+        thrustor_saturate: f64,
+        /// Written by a peer. Copied onto `thrusters` while the mission is `thruster_control`.
+        commanded_thrusters: [thruster_count]f64,
+        thrusters: [thruster_count]f64,
+    };
+}
 
 
 
@@ -88,7 +90,7 @@ pub const ControlContext = struct {
 const zero3: math.Vector3f = @splat(0);
 
 pub fn control(
-    control_ctx: *ControlContext,
+    control_ctx: anytype,
     perception: *const perception_mod.PerceptionContext,
     thruster_control: bool,
 ) !void {
@@ -101,7 +103,7 @@ pub fn control(
 }
 
 /// Updates the controller state and writes `control_ctx.thrusters`.
-pub fn controlUpdate(control_ctx: *ControlContext, perception: *const perception_mod.PerceptionContext) []f64 {
+pub fn controlUpdate(control_ctx: anytype, perception: *const perception_mod.PerceptionContext) []f64 {
 
     // VisualCommand
     //VECTORIZATION OF THE DATA

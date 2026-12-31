@@ -13,8 +13,7 @@ pub fn init(state: *State) !void {
 }
 
 pub fn deinit(state: *State) void {
-    if (state.wait_queue) |*queue| queue.deinit();
-    state.wait_queue = null;
+    state.wait_queue.deinit();
 }
 
 pub fn wait(state: *State) !void {
@@ -82,7 +81,7 @@ pub const LinuxQueue = struct {
     }
 
     pub fn wait(state: *State) !void {
-        const queue = if (state.wait_queue) |*open| open else return error.WaitQueueNotInitialized;
+        const queue = &state.wait_queue;
         switch (queue.policy) {
             .Camera => _ = try sensors.cameraFd(&state.sensor),
             .IMU => if (sensors.imuFd(&state.sensor) == null) return error.ImuNotConfigured,

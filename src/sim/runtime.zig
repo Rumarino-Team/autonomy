@@ -9,16 +9,16 @@ const controller = @import("../autonomy/controller/controller.zig");
 const mission = @import("../autonomy/mission/missionv1.zig");
 const visualizer = @import("../visualizer/visualizer.zig");
 const sim_world = @import("SimulationWorld.zig");
-const hydrus = @import("../robots/auvs/hydrus_auv.zig");
 
 pub const State = sim_context.State;
 pub const Configuration = sim_context.Configuration;
 
 pub fn init(state: *State, allocator: std.mem.Allocator, io: std.Io) !void {
-    hydrus.initAutonomy(&state.control, &state.perception, &state.planning, &state.mission, &state.mission_exec);
+    Configuration.robot.initAutonomy(&state.control, &state.perception, &state.planning, &state.mission, &state.mission_exec);
+    state.mission.mission_id = Configuration.mission_id;
     try sim_world.SimulationWorldInit(&state.simulator, allocator, io);
     errdefer sim_world.SimulationWorldDeinit(&state.simulator);
-    try mission.startMission(&state.mission, &state.mission_exec, &mission.robosub);
+    try mission.startMission(&state.mission, &state.mission_exec, Configuration.missions);
     try sensors.init(&state.sensor, &state.simulator);
     errdefer sensors.deinit(&state.sensor, state.simulator.allocator);
     try visualizer.init(&state.visualizer, &state.simulator, allocator);

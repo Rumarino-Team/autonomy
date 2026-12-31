@@ -6,6 +6,7 @@ const controller = @import("../autonomy/controller/controller.zig");
 const perception = @import("../autonomy/perception/perception.zig");
 const planning = @import("../autonomy/planning/planning.zig");
 const mission = @import("../autonomy/mission/missionv1.zig");
+const hydrus = @import("../robots/auvs/hydrus_auv.zig");
 const drivers = @import("io.zig");
 const sensor_types = @import("sensors.zig");
 
@@ -21,7 +22,9 @@ pub const Configuration = struct {
     /// Preserve camera-driven ticks on ZED builds. Without a camera, tick at mission_hz.
     pub const waiting_policy: wait_queue.WaitingPolicy =
         if (build.zed_camera or build.zed_x_nano) .Camera else .Timer;
-    pub const robot: context.RobotId = .hydrus;
+    pub const robot = hydrus;
+    pub const mission_id: mission.MissionId = .prequalify_robosub;
+    pub const missions: []const mission.Task = &mission.robosub;
     pub const camera_device: [:0]const u8 = "/dev/video0";
     /// IP literal of the visualizer; null leaves networking off.
     pub const visualizer_host: ?[]const u8 = build.visualizer_host;
@@ -30,12 +33,14 @@ pub const Configuration = struct {
     pub const serial_baud: u32 = protocol.serial_baud;
 };
 
+pub const ControlContext = controller.ControlContext(Configuration.robot.thruster_count);
+
 pub const State = struct {
-    wait_queue: ?wait_queue.LinuxQueue = null,
+    wait_queue: wait_queue.LinuxQueue = undefined,
     networking: drivers.networking.NetworkingContext = .{},
     micro: drivers.micro.MicroControllerContext = .{},
     sensor: sensor_types.LinuxSensorContext = .{},
-    control: controller.ControlContext = undefined,
+    control: ControlContext = undefined,
     perception: perception.PerceptionContext = undefined,
     planning: planning.PlanningContext = .{},
     mission: mission.MissionContext = .{},

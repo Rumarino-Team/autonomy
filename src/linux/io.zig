@@ -7,7 +7,6 @@ const Configuration = linux_context.Configuration;
 const sensor_types = @import("sensors.zig");
 const Sensor = sensor_types.LinuxSensorContext;
 const perception_mod = @import("../autonomy/perception/perception.zig");
-const controller = @import("../autonomy/controller/controller.zig");
 const protocol = @import("../protocol.zig");
 const net = std.Io.net;
 const linux = std.os.linux;
@@ -312,7 +311,7 @@ pub const networking = struct {
         },
     };
 
-    pub fn pollData(net_ctx: *NetworkingContext, control_ctx: *controller.ControlContext) !void {
+    pub fn pollData(net_ctx: *NetworkingContext, control_ctx: *linux_context.ControlContext) !void {
         const socket = net_ctx.socket orelse return;
         var buffer: [@sizeOf(CommandPacket)]u8 = undefined;
         const size = while (true) {
@@ -409,7 +408,7 @@ pub const networking = struct {
         net_ctx.socket = null;
     }
 
-    pub fn Networking(net_ctx: *NetworkingContext, control_ctx: *controller.ControlContext) !void {
+    pub fn Networking(net_ctx: *NetworkingContext, control_ctx: *linux_context.ControlContext) !void {
         try pollData(net_ctx, control_ctx);
         // UDP telemetry is submitted from `AsyncWaitQueue.flush` after the tick.
     }
@@ -444,8 +443,10 @@ pub const micro = struct {
 
         bytes: [size]u8,
 
-        pub fn encode(thrusters: *const [context.thruster_count]f64) ThrusterCommand {
-            return fromThrusters(thrusters[0..protocol.thruster_count]);
+        pub fn encode(thrusters: []const f64) ThrusterCommand {
+            var first: [protocol.thruster_count]f64 = undefined;
+            @memcpy(&first, thrusters[0..protocol.thruster_count]);
+            return fromThrusters(&first);
         }
 
         /// Non-finite values become 0 and the rest are clamped to [-1, 1], then scaled
@@ -464,12 +465,10 @@ pub const micro = struct {
     };
 
     /// Opens the serial link when `config.serial_device` is set.
-    /// Only Proteus has thruster firmware on the ATmega328P runtime.
     pub fn init(mc: *MicroControllerContext, io: std.Io) !void {
         mc.io = io;
         if (comptime Configuration.serial_device == null) return;
         const path = comptime Configuration.serial_device.?;
-        if (Configuration.robot != .proteus) return error.NoFirmwareForRobot;
         mc.serial = try serial.open(io, path, Configuration.serial_baud, &mc.tx_buffer, mc.reply[0..0]);
     }
 
@@ -486,7 +485,7 @@ pub const micro = struct {
 
     /// Sends this tick's thruster command and reads any firmware replies.
     /// If the previous command is still being written, this tick's command is skipped.
-    pub fn sendThrusters(mc: *MicroControllerContext, thrusters: *const [context.thruster_count]f64) !void {
+    pub fn sendThrusters(mc: *MicroControllerContext, thrusters: []const f64) !void {
         const driver = if (mc.serial) |*open| open else return;
         try driver.progress(mc.io);
         if (driver.busy()) {

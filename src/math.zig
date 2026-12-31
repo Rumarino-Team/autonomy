@@ -185,8 +185,6 @@ pub fn tamMul(tam: []const Vector6f, v: Vector6f, out: []f64) []f64 {
     return result;
 }
 
-/// Max thrusters in a TAM buffer. Active rows are the robot's `tam_len`.
-pub const max_thrusters = 8;
 /// Linear map from 6-DOF command to per-thruster values: t_i = dot(tam[i], input).
 /// Clamps to ±`thrustor_saturate`, then divides by `output_scale`.
 /// `out` must be at least `tam.len` elements; returns `out[0..tam.len]`.

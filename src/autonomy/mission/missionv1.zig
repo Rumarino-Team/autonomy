@@ -138,7 +138,7 @@ pub fn startMission(mission_ctx: *MissionContext, exec: *Executor, program: []co
     mission_ctx.goals_len = 0;
 }
 
-pub fn lookAt(control_ctx: *const controller.ControlContext, from: Vec, target: Vec) math.Quaternionf {
+pub fn lookAt(control_ctx: anytype, from: Vec, target: Vec) math.Quaternionf {
     const offset = target - from;
     if (math.length3f(offset) <= 1e-6) return control_ctx.target_orientation;
     return math.lookWithinLimits(
@@ -149,7 +149,7 @@ pub fn lookAt(control_ctx: *const controller.ControlContext, from: Vec, target: 
     ) catch control_ctx.target_orientation;
 }
 
-fn applyGoal(mission_ctx: *MissionContext, control_ctx: *controller.ControlContext, goal: Target) void {
+fn applyGoal(mission_ctx: *MissionContext, control_ctx: anytype, goal: Target) void {
     const orientation = lookAt(control_ctx, goal.position, goal.look_at);
     control_ctx.available_vioslam_degress = .{ true, true, true, true, true, true };
     control_ctx.direct_controlled_translation = null;
@@ -167,7 +167,7 @@ pub fn RunMission(
     mission_ctx: *MissionContext,
     exec: *Executor,
     perception: *const perception_mod.PerceptionContext,
-    control_ctx: *controller.ControlContext,
+    control_ctx: anytype,
 ) !void {
     try exec.update(perception);
     switch (exec.status) {

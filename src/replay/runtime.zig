@@ -7,14 +7,14 @@ const perception = @import("../autonomy/perception/perception.zig");
 const planning = @import("../autonomy/planning/planning.zig");
 const controller = @import("../autonomy/controller/controller.zig");
 const mission = @import("../autonomy/mission/missionv1.zig");
-const hydrus = @import("../robots/auvs/hydrus_auv.zig");
 
 pub const State = replay_context.State;
 pub const Configuration = replay_context.Configuration;
 
 pub fn init(state: *State) !void {
-    hydrus.initAutonomy(&state.control, &state.perception, &state.planning, &state.mission, &state.mission_exec);
-    try mission.startMission(&state.mission, &state.mission_exec, &mission.robosub);
+    Configuration.robot.initAutonomy(&state.control, &state.perception, &state.planning, &state.mission, &state.mission_exec);
+    state.mission.mission_id = Configuration.mission_id;
+    try mission.startMission(&state.mission, &state.mission_exec, Configuration.missions);
     try sensors.init(&state.sensor);
     try WaitQueue.init(state);
 }

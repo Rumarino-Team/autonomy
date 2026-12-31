@@ -313,10 +313,6 @@ pub const runtime = struct {
     pub const SensorIndex = enum(usize) { _ };
     pub const max_hulls = 5;
 
-    pub const thruster_count = 8;
-    pub const ThrusterCommands = [thruster_count]f64;
-    pub const ThrusterCommandInput = [thruster_count]f32;
-
     pub const Mesh = struct {
         positions: []const compile.Vec3f,
         triangles: []const compile.Triangle,

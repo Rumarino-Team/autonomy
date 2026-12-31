@@ -13,6 +13,7 @@ const controller = @import("../autonomy/controller/controller.zig");
 const perception_mod = @import("../autonomy/perception/perception.zig");
 const mission = @import("../autonomy/mission/missionv1.zig");
 const Configuration = sim_context.Configuration;
+const ControlContext = sim_context.ControlContext;
 const World = if (simulator_enabled) sim.SimulationWorldContext else opaque {};
 
 pub const VisualizerContext = struct {
@@ -58,7 +59,7 @@ pub fn deinit(visualizer: *VisualizerContext) void {
 pub fn Visualize(
     visualizer: *VisualizerContext,
     world: *World,
-    control_ctx: *controller.ControlContext,
+    control_ctx: *ControlContext,
     perception: *perception_mod.PerceptionContext,
     mission_ctx: *mission.MissionContext,
 ) !void {
@@ -120,7 +121,7 @@ const Gui = struct {
         .ki = @splat(0),
         .kd = @splat(0),
     },
-    direct_values: [8]f64 = @splat(0),
+    direct_values: [Configuration.robot.thruster_count]f64 = @splat(0),
     saw_state: bool = false,
 
     fn init(allocator: std.mem.Allocator, world: *const World) !Gui {
@@ -157,7 +158,7 @@ const Gui = struct {
     fn tick(
         self: *Gui,
         world: *World,
-        control: *controller.ControlContext,
+        control: *ControlContext,
         perception: *perception_mod.PerceptionContext,
         mission_ctx: *mission.MissionContext,
     ) !void {
@@ -470,7 +471,7 @@ const Gui = struct {
     fn drawScene(
         self: *Gui,
         world: *const World,
-        control: *const controller.ControlContext,
+        control: *const ControlContext,
         perception: *const perception_mod.PerceptionContext,
         mission_ctx: *const mission.MissionContext,
     ) void {
@@ -536,7 +537,7 @@ const Gui = struct {
 };
 
 /// Rows of the TAM in use; the rest of `ControlContext.tam` is zero padding.
-fn thrusterCount(control: *const controller.ControlContext) usize {
+fn thrusterCount(control: *const ControlContext) usize {
     var count: usize = 0;
     for (control.tam, 0..) |row, i| {
         if (@reduce(.Or, row != @as(context.Vector6, @splat(0)))) count = i + 1;
