@@ -32,32 +32,3 @@ pub const RuntimeKind = enum {
     simulation,
     replay,
 };
-
-
-pub const EventKind = enum(u8){
-    //Runtime Events
-    runtime_start,
-    runtime_stop,
-    tick_begin,
-    tick_end,
-    deadline_missed,
-
-    //Sensors Events
-    camera_received,
-    imu_received,
-};
-
-pub const PayloadID = u64;
-pub const Payload = union(enum){
-    none,
-    inline_data : []const u8,
-    reference: PayloadID
-};
-
-pub const Event = struct{
-    id: u64,
-    timestamp_ns: u64,
-    frame: u64,
-    kind: EventKind,
-    payload: Payload
-};

@@ -6,6 +6,7 @@ const perception = @import("../autonomy/perception/perception.zig");
 const planning = @import("../autonomy/planning/planning.zig");
 const controller = @import("../autonomy/controller/controller.zig");
 const mission = @import("../autonomy/mission/missionv1.zig");
+const events = @import("../autonomy/events.zig");
 const micro = drivers.micro;
 const networking = drivers.networking;
 pub const State = linux_context.State;
@@ -54,9 +55,18 @@ pub fn checkMissionDeadline(state: *State, io: std.Io) !void {
 
 pub fn run(state: *State, io: std.Io) !void {
     if (state.mission_exec.status == .running) {
-        try checkMissionDeadline(state, io);
+        try checkMissionDeadline(state, io);// TODO: This should go!!!
+        state.events.frame += 1;
+        events.append(&state.events ,std.Io.Clock.now(io), .frame_begin, .none);
         try WaitQueue.wait(state);
+        events.append(&state.events, std.Io.Clock.now(io), .tick_begin, .none);
         try ComputeTick(state);
+        events.append(&state.events, std.Io.Clock.now(io), .tick_end, .none);
         try WaitQueue.flush(state);
+        events.append(&state.events, std.Io.Clock.now(io), .frame_end, .none);
+
+
+        events.reset(&state.events);
+
     }
 }

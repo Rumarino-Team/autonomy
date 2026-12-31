@@ -9,6 +9,8 @@ const mission = @import("../autonomy/mission/missionv1.zig");
 const hydrus = @import("../robots/auvs/hydrus_auv.zig");
 const drivers = @import("io.zig");
 const sensor_types = @import("sensors.zig");
+const events = @import("../autonomy/events.zig");
+const recorder = @import("recorder.zig");
 
 pub const PlatformType = enum {
     LinuxJetson,
@@ -37,6 +39,10 @@ pub const ControlContext = controller.ControlContext(Configuration.robot.thruste
 
 pub const State = struct {
     wait_queue: wait_queue.LinuxQueue = undefined,
+
+    events: events.EventContext = .{},
+    recorder: recorder.RecorderContext = .{},
+
     networking: drivers.networking.NetworkingContext = .{},
     micro: drivers.micro.MicroControllerContext = .{},
     sensor: sensor_types.LinuxSensorContext = .{},

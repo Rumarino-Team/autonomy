@@ -77,7 +77,37 @@ pub const LinuxQueue = struct {
     /// Submits this tick's outgoing serial and UDP work after compute.
     pub fn flush(state: *State) !void {
         try micro.sendThrusters(&state.micro, &state.control.thrusters);
-        try networking.sendData(&state.networking, &state.perception);
+
+
+
+        // Sendinn
+        const socket = state.networking.socket orelse return;
+        const position = std.mem.asBytes(&state.perception.estimated_position);
+        const orientation = std.mem.asBytes(&state.perception.estimated_attitude);
+        const vectors = [2]std.posix.iovec_const{
+            .{ .base = position.ptr, .len = position.len },
+            .{ .base = orientation.ptr, .len = orientation.len },
+        };
+        const message: linux.msghdr_const = .{
+            .name = null,
+            .namelen = 0,
+            .iov = &vectors,
+            .iovlen = vectors.len,
+            .control = null,
+            .controllen = 0,
+            .flags = 0,
+        };
+        while (true) {
+            const result = linux.sendmsg(socket.handle, &message, 0);
+            switch (linux.errno(result)) {
+                .SUCCESS => return,
+                .INTR => continue,
+                else => return error.SendFailed,
+            }
+        }
+        //TODO Implement dcorrectly
+        // recorder.submit(&state.recorder,&state.wait_queue.ring,
+    // );
     }
 
     pub fn wait(state: *State) !void {

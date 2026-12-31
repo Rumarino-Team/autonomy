@@ -1,12 +1,10 @@
 //! Linux hardware drivers: UART, timerfd, UDP, thruster MCU serial, V4L2 cameras, and ZED IMUs.
 const std = @import("std");
 const builtin = @import("builtin");
-const context = @import("../Context.zig");
 const linux_context = @import("Context.zig");
 const Configuration = linux_context.Configuration;
 const sensor_types = @import("sensors.zig");
 const Sensor = sensor_types.LinuxSensorContext;
-const perception_mod = @import("../autonomy/perception/perception.zig");
 const protocol = @import("../protocol.zig");
 const net = std.Io.net;
 const linux = std.os.linux;
@@ -291,17 +289,6 @@ pub const networking = struct {
     };
 
 
-    const TelemetrySendData = struct {
-        position: *const context.Vector3,
-        orientation: *const context.Vector4,
-
-        fn borrow(perception: *const perception_mod.PerceptionContext) TelemetrySendData {
-            return .{
-                .position = &perception.estimated_position,
-                .orientation = &perception.estimated_attitude,
-            };
-        }
-    };
     const CommandPacket = extern struct {
         pid_constants: extern struct {
             rotation_gate: f64,
@@ -336,54 +323,6 @@ pub const networking = struct {
         net_ctx.received_packets +%= 1;
     }
 
-    fn Iovecs(comptime T: type) type {
-        return [@typeInfo(T).@"struct".field_names.len]std.posix.iovec_const;
-    }
-
-    fn collectIovecs(data: anytype) Iovecs(@TypeOf(data)) {
-        var vectors: Iovecs(@TypeOf(data)) = undefined;
-
-        inline for (@typeInfo(@TypeOf(data)).@"struct".field_names, 0..) |name, i| {
-            const pointer = @field(data, name);
-            const bytes = std.mem.asBytes(pointer);
-
-            vectors[i] = .{
-                .base = bytes.ptr,
-                .len = bytes.len,
-            };
-        }
-        return vectors;
-    }
-
-
-    pub fn sendData(net_ctx: *const NetworkingContext, perception: *const perception_mod.PerceptionContext) !void {
-        const socket = net_ctx.socket orelse return;
-        const data = TelemetrySendData.borrow(perception);
-        const vectors = collectIovecs(data);
-    
-        const message : linux.msghdr_const = .{
-                    .name = null,
-                    .namelen = 0,
-                    .iov = &vectors,
-                    .iovlen = vectors.len,
-                    .control = null,
-                    .controllen = 0,
-                    .flags = 0,
-                    };
-
-        while(true){
-            const result = linux.sendmsg(socket.handle, &message, 0);
-            switch (linux.errno(result)) {
-                .SUCCESS => return,
-                .INTR => continue,
-                else => return error.SendFailed,
-            }
-        }
-
-
-    }
-
-
     pub const robot_port: u16 = 7101;
     pub const visualizer_port: u16 = 7111;
     pub fn init(net_ctx: *NetworkingContext, io: std.Io) !void {
@@ -410,7 +349,7 @@ pub const networking = struct {
 
     pub fn Networking(net_ctx: *NetworkingContext, control_ctx: *linux_context.ControlContext) !void {
         try pollData(net_ctx, control_ctx);
-        // UDP telemetry is submitted from `AsyncWaitQueue.flush` after the tick.
+        // UDP telemetry is submitted from `WaitQueue.flush` after the tick.
     }
 };
 
