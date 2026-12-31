@@ -1,5 +1,5 @@
 //! ATmega328P firmware State. The MCU does not run autonomy.
-const protocol = @import("proteus_protocol");
+const protocol = @import("../protocol.zig");
 
 pub const PlatformType = enum {
     ATmega328P,

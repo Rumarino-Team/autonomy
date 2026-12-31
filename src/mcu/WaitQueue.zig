@@ -1,5 +1,5 @@
 //! MCU WaitQueue: poll USART in `wait`, write the pending reply in `flush`.
-const protocol = @import("proteus_protocol");
+const protocol = @import("../protocol.zig");
 const mcu_context = @import("Context.zig");
 const drivers = @import("io.zig");
 const serial = drivers.serial;

@@ -1,6 +1,6 @@
 //! ATmega328P firmware runtime: command decode and the main loop.
 //! Board drivers live in `io.zig`. The packet layout stays in `src/protocol.zig`.
-const protocol = @import("proteus_protocol");
+const protocol = @import("../protocol.zig");
 const mcu_context = @import("Context.zig");
 const drivers = @import("io.zig");
 const WaitQueue = @import("WaitQueue.zig");

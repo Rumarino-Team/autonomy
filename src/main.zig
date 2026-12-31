@@ -1,7 +1,17 @@
-//! Build root. Simulator builds run the MuJoCo world; otherwise the Linux runtime.
+//! Executable root. Compile-time flags select the platform `main`.
 const build = @import("build_options");
 
-pub const main = if (build.simulator)
-    @import("sim/main.zig").main
+const platform = if (build.mcu)
+    @import("mcu/main.zig")
+else if (build.replay)
+    @import("replay/main.zig")
+else if (build.simulator)
+    @import("sim/main.zig")
 else
-    @import("linux/main.zig").main;
+    @import("linux/main.zig");
+
+comptime {
+    _ = platform.main;
+}
+
+pub const main = platform.main;

@@ -15,7 +15,9 @@ pub fn build(b: *std.Build) !void {
         }),
     });
 
-    const simulator = b.option(bool, "simulator", "Compile the native Zig/MuJoCo simulator") orelse true;
+    const replay = b.option(bool, "replay", "Run the replay runtime (disables the simulator)") orelse false;
+    const simulator_requested = b.option(bool, "simulator", "Compile the native Zig/MuJoCo simulator") orelse true;
+    const simulator = simulator_requested and !replay;
     const peers = b.option(bool, "peers", "Compile UDP peer endpoints") orelse false;
     const zed_camera = b.option(bool, "zed-camera", "Enable ZED 2i V4L2 capture backend (no ZED SDK)") orelse false;
     const zed_x_nano = b.option(bool, "zed-x-nano", "Enable ZED X Nano dual V4L2 + SPSC IMU capture (no ZED SDK)") orelse false;
@@ -27,6 +29,8 @@ pub fn build(b: *std.Build) !void {
     const visualizer_host = b.option([]const u8, "visualizer-host", "IP of the remote visualizer UDP peer") orelse null;
     const build_options = b.addOptions();
     build_options.addOption(bool, "simulator", simulator);
+    build_options.addOption(bool, "replay", replay);
+    build_options.addOption(bool, "mcu", false);
     build_options.addOption(bool, "peers", peers);
     build_options.addOption(bool, "zed_camera", zed_camera);
     build_options.addOption(bool, "zed_x_nano", zed_x_nano);
@@ -212,23 +216,24 @@ pub fn build(b: *std.Build) !void {
         .os_tag = .freestanding,
         .abi = .none,
     });
+    const proteus_options = b.addOptions();
+    proteus_options.addOption(bool, "simulator", false);
+    proteus_options.addOption(bool, "replay", false);
+    proteus_options.addOption(bool, "mcu", true);
     const proteus_obj = b.addObject(.{
         .name = "proteus",
         .use_llvm = true,
         .root_module = b.createModule(.{
-            .root_source_file = b.path("src/mcu/main.zig"),
+            .root_source_file = b.path("src/main.zig"),
             .target = proteus_target,
             .optimize = .ReleaseSmall,
             .single_threaded = true,
             .link_libc = false,
             .error_tracing = false,
             .pic = false,
-            .imports = &.{.{
-                .name = "proteus_protocol",
-                .module = b.createModule(.{ .root_source_file = b.path("src/protocol.zig") }),
-            }},
         }),
     });
+    proteus_obj.root_module.addOptions("build_options", proteus_options);
     const proteus_link = b.addSystemCommand(&.{ "avr-gcc", "-mmcu=atmega328p", "-Os" });
     proteus_link.addFileArg(proteus_obj.getEmittedBin());
     proteus_link.addArg("-o");
@@ -242,15 +247,26 @@ pub fn build(b: *std.Build) !void {
     proteus_step.dependOn(&install_proteus_elf.step);
     proteus_step.dependOn(&install_proteus_hex.step);
 
+    const replay_options = b.addOptions();
+    replay_options.addOption(bool, "simulator", false);
+    replay_options.addOption(bool, "replay", true);
+    replay_options.addOption(bool, "mcu", false);
+    replay_options.addOption(bool, "peers", peers);
+    replay_options.addOption(bool, "zed_camera", zed_camera);
+    replay_options.addOption(bool, "zed_x_nano", zed_x_nano);
+    replay_options.addOption(bool, "nn", nn);
+    replay_options.addOption(bool, "sim_realtime", sim_realtime);
+    replay_options.addOption(bool, "gui", gui);
+    replay_options.addOption(?[]const u8, "visualizer_host", visualizer_host);
     const replay_exe = b.addExecutable(.{
         .name = "replay",
         .root_module = b.createModule(.{
-            .root_source_file = b.path("src/replay_main.zig"),
+            .root_source_file = b.path("src/main.zig"),
             .target = target,
             .optimize = optimize,
         }),
     });
-    replay_exe.root_module.addOptions("build_options", build_options);
+    replay_exe.root_module.addOptions("build_options", replay_options);
     replay_exe.root_module.link_libc = true;
     const replay_step = b.step("replay", "Build the replay runtime (playback not implemented yet)");
     const install_replay = b.addInstallArtifact(replay_exe, .{});
