@@ -1,9 +1,9 @@
 const std = @import("std");
 
-pub const Vector2f = @Vector(2, f64);
-pub const Vector3f = @Vector(3, f64);
-pub const Vector6f = @Vector(6, f64);
-pub const Quaternionf = @Vector(4, f64);
+pub const Vector2f = @Vector(2, f32);
+pub const Vector3f = @Vector(3, f32);
+pub const Vector6f = @Vector(6, f32);
+pub const Quaternionf = @Vector(4, f32);
 
 pub const Pose = struct {
     pos: Vector3f,
@@ -19,11 +19,11 @@ pub inline fn xy(v: Vector3f) Vector2f {
     return .{ v[0], v[1] };
 }
 
-pub inline fn dot2f(a: Vector2f, b: Vector2f) f64 {
+pub inline fn dot2f(a: Vector2f, b: Vector2f) f32 {
     return @reduce(.Add, a * b);
 }
 
-pub inline fn length2f(v: Vector2f) f64 {
+pub inline fn length2f(v: Vector2f) f32 {
     return @sqrt(dot2f(v, v));
 }
 
@@ -32,57 +32,11 @@ pub inline fn normalize2f(v: Vector2f) Vector2f {
     return v / @as(Vector2f, @splat(len));
 }
 
-pub inline fn dot3f(a: Vector3f, b: Vector3f) f64 {
+pub inline fn dot3f(a: Vector3f, b: Vector3f) f32 {
     return @reduce(.Add, a * b);
 }
 
-/// Body X, Y, Z, roll, pitch, yaw.
-pub const interaction_output_len = 6;
-
-pub const InteractionMapError = error{
-    InteractionRowCountMismatch,
-    InteractionColumnCountMismatch,
-};
-
-/// Each interaction row is dotted with `error_vector`. Row count must be [`interaction_output_len`]; every row length must match `error_vector.len`.
-pub fn mapInteraction(
-    interaction: []const []const f64,
-    error_vector: []const f64,
-) InteractionMapError![interaction_output_len]f64 {
-    if (interaction.len != interaction_output_len)
-        return error.InteractionRowCountMismatch;
-    var mapped: [interaction_output_len]f64 = undefined;
-    for (interaction, &mapped) |row, *out| {
-        if (row.len != error_vector.len)
-            return error.InteractionColumnCountMismatch;
-        var sum: f64 = 0;
-        for (row, error_vector) |gain, err| sum += gain * err;
-        out.* = sum;
-    }
-    return mapped;
-}
-
-/// Per axis: position when `position_available`, otherwise visual, otherwise zero.
-/// A null visual vector means vision is unavailable on every axis.
-pub fn greedy6(
-    position: Vector6f,
-    visual: ?Vector6f,
-    position_available: [interaction_output_len]bool,
-) Vector6f {
-    var out: Vector6f = undefined;
-    inline for (0..interaction_output_len) |i| {
-        if (position_available[i]) {
-            out[i] = position[i];
-        } else if (visual) |vis| {
-            out[i] = vis[i];
-        } else {
-            out[i] = 0;
-        }
-    }
-    return out;
-}
-
-pub inline fn length3f(v: Vector3f) f64 {
+pub inline fn length3f(v: Vector3f) f32 {
     return @sqrt(dot3f(v, v));
 }
 
@@ -92,10 +46,10 @@ pub inline fn normalize3f(v: Vector3f) Vector3f {
 }
 
 pub inline fn cross3f(a: Vector3f, b: Vector3f) Vector3f {
-    const a_yzx = @shuffle(f64, a, undefined, Vector3f{ 1, 2, 0 });
-    const a_zxy = @shuffle(f64, a, undefined, Vector3f{ 2, 0, 1 });
-    const b_yzx = @shuffle(f64, b, undefined, Vector3f{ 1, 2, 0 });
-    const b_zxy = @shuffle(f64, b, undefined, Vector3f{ 2, 0, 1 });
+    const a_yzx = @shuffle(f32, a, undefined, Vector3f{ 1, 2, 0 });
+    const a_zxy = @shuffle(f32, a, undefined, Vector3f{ 2, 0, 1 });
+    const b_yzx = @shuffle(f32, b, undefined, Vector3f{ 1, 2, 0 });
+    const b_zxy = @shuffle(f32, b, undefined, Vector3f{ 2, 0, 1 });
 
     return a_yzx * b_zxy - a_zxy * b_yzx;
 }
@@ -130,48 +84,33 @@ pub inline fn quaternionRotate(q: Quaternionf, v: Vector3f) Vector3f {
     return v + @as(Vector3f, @splat(q[3])) * t + cross3f(qv, t);
 }
 
+/// Shortest-path rotation vector (axis * angle, rad) of a unit quaternion {x, y, z, w}.
+pub inline fn quaternionToRotationVector(q: Quaternionf) Vector3f {
+    const s: f32 = if (q[3] < 0) -1 else 1;
+    const v: Vector3f = .{ s * q[0], s * q[1], s * q[2] };
+    const n = length3f(v);
+    if (n < 1e-9) return @as(Vector3f, @splat(2.0)) * v;
+    return @as(Vector3f, @splat(2.0 * std.math.atan2(n, s * q[3]) / n)) * v;
+}
+
 pub inline fn quaternionToEuler(q: Quaternionf) Vector3f {
     const x, const y, const z, const w = q;
 
-    const sinr_cosp: f64 = 2.0 * (w * x + y * z);
-    const cosr_cosp: f64 = 1.0 - 2.0 * (x * x + y * y);
-    const roll: f64 = std.math.atan2(sinr_cosp, cosr_cosp);
+    const sinr_cosp: f32 = 2.0 * (w * x + y * z);
+    const cosr_cosp: f32 = 1.0 - 2.0 * (x * x + y * y);
+    const roll: f32 = std.math.atan2(sinr_cosp, cosr_cosp);
 
-    const sinp: f64 = 2.0 * (w * y - z * x);
-    const pitch: f64 = if (@abs(sinp) >= 1.0)
+    const sinp: f32 = 2.0 * (w * y - z * x);
+    const pitch: f32 = if (@abs(sinp) >= 1.0)
         if (sinp < 0.0) -std.math.pi / 2.0 else std.math.pi / 2.0
     else
         std.math.asin(sinp);
 
-    const siny_cosp: f64 = 2.0 * (w * z + x * y);
-    const cosy_cosp: f64 = 1.0 - 2.0 * (y * y + z * z);
-    const yaw: f64 = std.math.atan2(siny_cosp, cosy_cosp);
+    const siny_cosp: f32 = 2.0 * (w * z + x * y);
+    const cosy_cosp: f32 = 1.0 - 2.0 * (y * y + z * z);
+    const yaw: f32 = std.math.atan2(siny_cosp, cosy_cosp);
 
     return .{ roll, pitch, yaw };
-}
-
-/// Inverse of `quaternionToEuler`: roll about X, pitch about Y, yaw about Z.
-pub fn eulerToQuaternion(euler: Vector3f) Quaternionf {
-    const roll, const pitch, const yaw = euler;
-    const half_roll = roll * 0.5;
-    const half_pitch = pitch * 0.5;
-    const half_yaw = yaw * 0.5;
-    const cr = @cos(half_roll);
-    const sr = @sin(half_roll);
-    const cp = @cos(half_pitch);
-    const sp = @sin(half_pitch);
-    const cy = @cos(half_yaw);
-    const sy = @sin(half_yaw);
-    return .{
-        sr * cp * cy - cr * sp * sy,
-        cr * sp * cy + sr * cp * sy,
-        cr * cp * sy - sr * sp * cy,
-        cr * cp * cy + sr * sp * sy,
-    };
-}
-
-pub inline fn wrapAngle(angle: f64) f64 {
-    return @mod(angle + std.math.pi, 2.0 * std.math.pi) - std.math.pi;
 }
 
 pub fn withinDeadband(err: f64, deadband: f64) f64 {
@@ -180,6 +119,12 @@ pub fn withinDeadband(err: f64, deadband: f64) f64 {
 }
 
 pub const BoxMetrics2d = struct {
+    cx: f64,
+    cy: f64,
+    height: f64,
+};
+
+pub const Ibvs_vector = struct {
     cx: f64,
     cy: f64,
     height: f64,
@@ -203,117 +148,64 @@ pub fn boxMetrics(
     return .{ .cx = cx, .cy = cy, .height = height };
 }
 
-pub fn rotationBetween(forward: Vector3f, dir: Vector3f) Quaternionf {
-    const dot = dot3f(forward, dir);
+// Body-frame control geometry: constrained looks.
+pub const identity: Quaternionf = .{ 0, 0, 0, 1 }; // x,y,z,w
+pub const Error = error{ InvalidVector, InvalidQuaternion, InvalidAngle, InvalidTolerance };
 
-    if (dot < -1.0 + 1e-6) {
-        // Opposite vectors: choose an arbitrary perpendicular axis.
-        const axis = if (@abs(forward[0]) < @abs(forward[1]))
-            normalize3f(cross3f(forward, .{ 1, 0, 0 }))
-        else
-            normalize3f(cross3f(forward, .{ 0, 1, 0 }));
+const vec_eps: f32 = 1e-6;
 
-        // 180 degree rotation: sin(pi/2) = 1, cos(pi/2) = 0.
-        return .{ axis[0], axis[1], axis[2], 0.0 };
-    }
+/// Rotation alpha around arbitrary camera-forward BODY axis.
+/// This is only an axis-angle quaternion; it does not align a look direction.
+pub fn forwardRotation(forward_body: Vector3f, alpha: f32) Error!Quaternionf {
+    const forward_len = length3f(forward_body);
+    if (!std.math.isFinite(forward_len) or forward_len <= vec_eps) return error.InvalidVector;
+    const f = normalize3f(forward_body);
+    if (!std.math.isFinite(alpha)) return error.InvalidAngle;
+    const v = f * @as(Vector3f, @splat(std.math.sin(alpha / 2)));
+    return .{ v[0], v[1], v[2], std.math.cos(alpha / 2) };
+}
 
-    const q: Quaternionf = .{
-        cross3f(forward, dir)[0],
-        cross3f(forward, dir)[1],
-        cross3f(forward, dir)[2],
-        1.0 + dot,
-    };
-
+pub fn normalizedQuat(q: Quaternionf) Error!Quaternionf {
+    const n2 = @reduce(.Add, q * q);
+    if (!std.math.isFinite(n2) or n2 <= vec_eps * vec_eps) return error.InvalidQuaternion;
     return normalize4f(q);
 }
 
-pub inline fn poseTo6f(pose: Pose) Vector6f {
-    const x, const y, const z = pose.pos;
-    const rot = normalize4f(pose.quat);
-    const roll, const pitch, const yaw = quaternionToEuler(rot);
-
-    return .{ x, y, z, roll, pitch, yaw };
-}
-
-pub fn tamMul(tam: []const Vector6f, v: Vector6f, out: []f64) []f64 {
-    const result = out[0..tam.len];
-
-    for (tam, result) |row, *r| {
-        r.* = @reduce(.Add, row * v);
+/// Point `forward_body` at `look_world` using only body X, then Z, then Y, each clamped
+/// to `±max_abs`. Heading (Z) is solved first, then nod (X), then twist (Y).
+/// A zero limit leaves that axis at `reference_q`.
+pub fn lookWithinLimits(forward_body: Vector3f, look_world: Vector3f, reference_q: Quaternionf, max_abs: Vector3f) Error!Quaternionf {
+    const axes = [3]Vector3f{ .{ 1, 0, 0 }, .{ 0, 1, 0 }, .{ 0, 0, 1 } };
+    const limits = [3]f32{ max_abs[0], max_abs[1], max_abs[2] };
+    const order = [3]usize{ 2, 0, 1 };
+    var q = try normalizedQuat(reference_q);
+    for (order) |i| {
+        const limit = @abs(limits[i]);
+        if (limit == 0) continue;
+        const angle = axisAimAngle(axes[i], forward_body, look_world, q) catch |err| switch (err) {
+            error.InvalidVector => continue,
+            else => |e| return e,
+        } orelse continue;
+        q = try normalizedQuat(quaternionMul(q, try forwardRotation(axes[i], std.math.clamp(angle, -limit, limit))));
     }
-
-    return result;
+    return q;
 }
 
-/// Max thrusters in TAM buffers; must match `MissionConfig.thruster_count`.
-pub const max_thrusters = 8;
-/// Linear map from 6-DOF command to per-thruster values: t_i = dot(tam[i], input).
-/// Clamps to ±`thrustor_saturate`, then divides by 5 (backend scale in MissionContext).
-/// `out` must be at least `tam.len` elements; returns `out[0..tam.len]`.
-/// Mixed thruster commands; narrow to f32 only at the hardware / telemetry boundary.
-pub fn tamToThrusters(
-    tam: []const Vector6f,
-    input: Vector6f,
-    thrustor_saturate: f64,
-    output_scale: f64,
-    out: []f64,
-) []f64 {
-    std.debug.assert(out.len >= tam.len);
-    std.debug.assert(output_scale > 0);
-    const thruster_values = tamMul(tam, input, out);
-    for (thruster_values) |*value| {
-        value.* = std.math.clamp(value.*, -thrustor_saturate, thrustor_saturate);
-        value.* /= output_scale;
-    }
-    return thruster_values;
-}
-
-/// Maps a 6-DOF PID wrench into the 6-DOF command vector expected by `math.tamMul`.
-///
-/// Pose `orientation` (unit quaternion `rot`) rotates body vectors into world:
-///   f_world = R(rot) · f_body     (3×1 = 3×3 · 3×1)
-///
-/// PID linear output `wrench[0..3]` is treated as force in **world** axes (from
-/// world-frame position error). Thruster mixing uses **body** X/Y after policy:
-///   f_body = R(rot)⁻¹ · f_world = R(conjugate(rot)) · f_world
-///
-/// Angular part of `wrench` is not re-rotated here; roll gets a sign fix for TAM.
-/// `yaw_error` is err[5] (heading error); if |yaw_error| > gate, body X/Y force is
-/// zeroed so the vehicle turns before surging.
-///
-/// Returns TAM input: [Fx_body, Fy_body, Fz, Mx, My, Mz].
-pub fn wrenchToThrusterInput(
-    wrench: Vector6f,
-    orientation: Quaternionf,
-    yaw_error: f64,
-    close_enough_yaw_gate: f64,
-) Vector6f {
-    const rot = normalize4f(orientation);
-    const world_force: Vector3f = .{ wrench[0], wrench[1], wrench[2] };
-    const rotated = quaternionRotate(quaternionConjugate(rot), world_force);
-    var body_force = rotated;
-    if (@abs(yaw_error) > close_enough_yaw_gate) {
-        body_force[0] = 0.0;
-        body_force[1] = 0.0;
-    }
-    return .{
-        body_force[0],
-        body_force[1],
-        body_force[2],
-        -wrench[3],
-        wrench[4],
-        wrench[5],
-    };
-}
-
-pub fn debug3f(comptime s: []const u8, v: Vector3f) void {
-    std.log.debug(s ++ " {{ {d:5.2} {d:5.2} {d:5.2} }}", .{
-        v[0], v[1], v[2],
-    });
-}
-
-pub fn debug6f(comptime s: []const u8, v: Vector6f) void {
-    std.log.debug(s ++ " {{ {d:5.2} {d:5.2} {d:5.2} {d:5.2} {d:5.2} {d:5.2} }}", .{
-        v[0], v[1], v[2], v[3], v[4], v[5],
-    });
+fn axisAimAngle(axis_body: Vector3f, forward_body: Vector3f, look_world: Vector3f, reference_q: Quaternionf) Error!?f32 {
+    const axis_len = length3f(axis_body);
+    if (!std.math.isFinite(axis_len) or axis_len <= vec_eps) return error.InvalidVector;
+    const axis = normalize3f(axis_body);
+    const forward_len = length3f(forward_body);
+    if (!std.math.isFinite(forward_len) or forward_len <= vec_eps) return error.InvalidVector;
+    const forward = normalize3f(forward_body);
+    const look_len = length3f(look_world);
+    if (!std.math.isFinite(look_len) or look_len <= vec_eps) return error.InvalidVector;
+    const look = normalize3f(look_world);
+    const reference = try normalizedQuat(reference_q);
+    const f = forward - axis * @as(Vector3f, @splat(dot3f(axis, forward)));
+    if (length3f(f) <= vec_eps) return error.InvalidVector;
+    const look_body = quaternionRotate(quaternionConjugate(reference), look);
+    const l = look_body - axis * @as(Vector3f, @splat(dot3f(axis, look_body)));
+    if (length3f(l) <= vec_eps) return null;
+    return std.math.atan2(dot3f(axis, cross3f(f, l)), dot3f(f, l));
 }
